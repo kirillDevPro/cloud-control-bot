@@ -2,7 +2,7 @@
 aiogram==3.34.0
 
 # HTTP client for API requests
-httpx==0.28.1
+httpx==0.29.0
 
 # ICMP Ping
 ping3==5.1.6
