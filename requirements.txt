@@ -17,7 +17,7 @@ pyyaml==6.0.4
 pytz==2026.6
 
 # X.509 certificate parsing for SSL-expiry checks (tz-aware not_valid_after_utc)
-cryptography==50.0.2
+cryptography==51.0.1
 
 # AWS SDK
 boto3==1.44.12
