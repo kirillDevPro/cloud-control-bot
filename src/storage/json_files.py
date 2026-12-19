@@ -19,8 +19,10 @@ def backup_corrupt_file(path: Path, *, keep_source: bool = False) -> Path:
     backup = path.with_suffix(f".{stamp}_{uuid4().hex}.backup")
     if keep_source:
         # A partial recovery must leave the input in place if replacement fails.
+        fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
-            shutil.copyfile(path, backup)
+            with os.fdopen(fd, "wb") as target, path.open("rb") as source:
+                shutil.copyfileobj(source, target)
         except OSError:
             backup.unlink(missing_ok=True)
             raise

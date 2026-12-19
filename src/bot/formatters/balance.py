@@ -46,7 +46,7 @@ def collect_provider_balances(
     if not providers:
         return {}
     # Records arrive oldest first. Read the file once for the entire dashboard.
-    latest_by_alias = {r.provider_alias: r for r in balance_repo.get_all_records()}
+    latest_by_alias = {r.provider_alias: r for r in balance_repo.current_records()}
     for alias, (provider, config) in providers.items():
         latest_record = latest_by_alias.get(alias)
 

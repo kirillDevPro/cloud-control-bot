@@ -306,6 +306,11 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
         records.sort(key=lambda r: r.timestamp)
         return records
 
+    def current_records(self) -> list[BalanceRecord]:
+        """Exclude future timestamps from every live view without rewriting history."""
+        now = datetime.now()
+        return [r for r in self.get_all_records() if r.timestamp <= now]
+
     def get_latest_record(
         self, provider: str | None = None, provider_alias: str | None = None
     ) -> BalanceRecord | None:
@@ -319,7 +324,7 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
         Returns:
             BalanceRecord | None: The latest record or None
         """
-        records = self.get_all_records()
+        records = self.current_records()
 
         if provider_alias:
             records = [r for r in records if r.provider_alias == provider_alias]
@@ -476,8 +481,8 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
 
         # Derive the deposit and sample set from the same history snapshot.
         records = [
-            r for r in self.get_all_records()
-            if isinstance(r, PrepaidBalanceRecord) and r.timestamp <= now
+            r for r in self.current_records()
+            if isinstance(r, PrepaidBalanceRecord)
             and (r.provider_alias == provider_alias if provider_alias
                  else not provider or r.provider_type == provider)
         ]
