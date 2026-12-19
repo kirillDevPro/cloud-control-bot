@@ -41,7 +41,7 @@ from ..utils import (
     safe_edit_message,
     show_screen,
 )
-from ..utils.message_editor import answer_navigation, mark_menu_replaced
+from ..utils.message_editor import answer_navigation, replace_callback_menu
 from ..utils.rich import blocks, stack
 from ...storage.runtime_settings import (
     get_balance_alert_settings,
@@ -284,6 +284,7 @@ async def callback_set_language(callback: CallbackQuery, state: FSMContext | Non
         return
     set_current_language(new_language)
 
+    menu_text = _("settings.menu_updated")
     if persisted:
         await answer_navigation(callback, _("settings.language_changed"))
     else:
@@ -293,19 +294,19 @@ async def callback_set_language(callback: CallbackQuery, state: FSMContext | Non
             "Language preference for user %s applied in-memory only (not persisted)",
             callback.from_user.id,
         )
-        await answer_navigation(callback, _("settings.language_not_saved"), show_alert=True)
+        warning = _("settings.language_not_saved")
+        if not await answer_navigation(callback, warning, show_alert=True):
+            menu_text = blocks(warning, menu_text)
 
     # Reply-keyboard labels cannot be edited in place, so a language switch must
     # re-send the main menu. reset_screen_from_callback removes the picker and sends
     # the menu as a PERSISTENT (untracked) screen, so its reply keyboard is not lost
     # when the user later navigates to another section.
-    sent = await reset_screen_from_callback(
-        callback, _("settings.menu_updated"), get_main_menu_keyboard()
+    visible = await replace_callback_menu(
+        lambda: reset_screen_from_callback(callback, menu_text, get_main_menu_keyboard())
     )
-    if sent is not None:
-        mark_menu_replaced()
-        if state is not None:
-            await state.clear()
+    if visible and state is not None:
+        await state.clear()
 
 
 @settings_router.callback_query(F.data == "settings_balance")
@@ -336,14 +337,15 @@ async def _answer_and_refresh_balance(
     callback: CallbackQuery, toast: str | None = None, *, show_alert: bool = False
 ) -> None:
     """Render the latest state even if the answer arrived late or expired."""
-    await answer_navigation(callback, toast, show_alert=show_alert)
+    acknowledged = await answer_navigation(callback, toast, show_alert=show_alert)
     # Concurrent admin actions may have updated the cache during the acknowledgement.
     settings = get_balance_alert_settings()
     if settings is not None:
         enabled, threshold = settings
-        await safe_edit_message(
-            callback, _balance_alerts_text(enabled, threshold), get_balance_alerts_keyboard(enabled)
-        )
+        text = _balance_alerts_text(enabled, threshold)
+        if show_alert and toast and not acknowledged:
+            text = blocks(toast, text)
+        await safe_edit_message(callback, text, get_balance_alerts_keyboard(enabled))
 
 
 @settings_router.callback_query(F.data.in_({"bal_alerts_on", "bal_alerts_off"}))

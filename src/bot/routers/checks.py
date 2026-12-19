@@ -118,15 +118,16 @@ def _parse_bounded_int(raw: str, low: int, high: int) -> int | None:
 
 
 async def _show_checks_list(
-    callback: CallbackQuery, server: Server, shared_state: DictProxy
+    callback: CallbackQuery, server: Server, shared_state: DictProxy, *, warning: bool = False
 ) -> None:
     """Render the check list using the live status of the resolved server."""
     apply_server_status(server, shared_state)
     server_key = server.composite_key
     checks = get_checks(server_key)
-    await safe_edit_message(
-        callback, format_checks_list(server, checks), get_checks_list_keyboard(server_key, checks)
-    )
+    text = format_checks_list(server, checks)
+    if warning:
+        text = blocks(_("checks.not_saved"), text)
+    await safe_edit_message(callback, text, get_checks_list_keyboard(server_key, checks))
 
 
 @checks_router.callback_query(F.data.startswith("chk_list_"))
@@ -320,7 +321,7 @@ async def _render_detail(
     if not server or server.composite_key != server_key or not check:
         await callback.answer(_("checks.not_found"))
         return
-    await answer_navigation(
+    acknowledged = await answer_navigation(
         callback, None if persisted else _("checks.not_saved"), show_alert=not persisted
     )
     all_stats = await asyncio.to_thread(
@@ -337,9 +338,12 @@ async def _render_detail(
     server = servers_repo.get_by_composite_key(server_key)
     if not server or server.composite_key != server_key or _find_check(server_key, check_id) != check:
         return
+    text = format_check_detail(server, check, stats, ssl_state)
+    if not persisted and not acknowledged:
+        text = blocks(_("checks.not_saved"), text)
     await safe_edit_message(
         callback,
-        format_check_detail(server, check, stats, ssl_state),
+        text,
         get_check_detail_keyboard(server_key, check_id, check.enabled),
     )
 
@@ -417,7 +421,9 @@ async def callback_check_delete_confirmed(
     forget_check(server_key, check_id)
     try:
         # Acknowledge the configuration change before waiting on a busy DB.
-        await answer_navigation(callback, _("checks.deleted") if persisted else _("checks.not_saved"))
+        acknowledged = await answer_navigation(
+            callback, _("checks.deleted") if persisted else _("checks.not_saved")
+        )
     finally:
         if persisted:
             await asyncio.to_thread(delete_check_history, stats_repo, server, check_id)
@@ -425,7 +431,7 @@ async def callback_check_delete_confirmed(
     server = servers_repo.get_by_composite_key(server_key)
     if not server or server.composite_key != server_key:
         return
-    await _show_checks_list(callback, server, shared_state)
+    await _show_checks_list(callback, server, shared_state, warning=not persisted and not acknowledged)
 
 
 @checks_router.callback_query(F.data.startswith("chk_del_"))

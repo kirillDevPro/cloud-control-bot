@@ -2,13 +2,14 @@
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from weakref import WeakValueDictionary
 
 from aiogram.fsm.context import FSMContext
 
-from aiogram.types import CallbackQuery, InaccessibleMessage, InlineKeyboardMarkup, TelegramObject
+from aiogram.types import CallbackQuery, InaccessibleMessage, InlineKeyboardMarkup, Message, TelegramObject
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramServerError
 
 from .rich import edit_rich
@@ -61,10 +62,11 @@ async def track_wizard_navigation(handler, event: TelegramObject, data):
     return await handler(event, data)
 
 
-async def answer_navigation(callback, text: str | None = None, *, show_alert: bool = False) -> None:
+async def answer_navigation(callback, text: str | None = None, *, show_alert: bool = False) -> bool:
     """An expired button acknowledgement does not prevent a screen refresh."""
     try:
         await callback.answer(text, show_alert=show_alert)
+        return True
     except (TelegramNetworkError, TelegramServerError) as exc:
         logger.warning("Navigation acknowledgement unavailable: %s", exc)
     except TelegramBadRequest as exc:
@@ -72,13 +74,19 @@ async def answer_navigation(callback, text: str | None = None, *, show_alert: bo
         if not any(reason in error for reason in ("query is too old", "query id is invalid", "query_id_invalid")):
             raise
         logger.debug("Navigation acknowledgement expired")
+    return False
 
 
-def mark_menu_replaced() -> None:
-    """A newly sent reply menu supersedes older callbacks from the same picker."""
+async def replace_callback_menu(send: Callable[[], Awaitable[Message | None]]) -> bool:
+    """Serialize a new reply menu with edits and retirement of the old picker."""
     edit = _edit.get()
-    if edit:
-        edit.screen.displayed = max(edit.screen.displayed, edit.order)
+    if edit is None:
+        return await send() is not None
+    async with edit.screen.lock:
+        if edit.order < edit.screen.displayed or await send() is None:
+            return False
+        edit.screen.displayed = edit.order
+        return True
 
 
 async def safe_edit_message(
