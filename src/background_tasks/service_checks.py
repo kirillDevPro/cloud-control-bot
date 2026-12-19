@@ -24,7 +24,7 @@ import asyncio
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiogram import Bot
@@ -95,6 +95,10 @@ _next_run_at: dict[tuple[str, str], float] = {}
 # suppress a genuine ICMP down alert for the same server.
 _last_notified_check_status: dict[tuple[str, str], str] = {}
 
+# Only edits and removals invalidate an in-flight reachability delivery.
+# A new address changes what to probe next, not what the admin was just told.
+_delivering: dict[tuple[str, str], None] = {}
+
 # Wall-clock time of the last delivered TCP/HTTP alert per (composite_key, check_id, direction),
 # so a recovery alert is never throttled by a recent failure alert and vice-versa.
 _last_check_notification_time: dict[tuple[str, str, str], float] = {}
@@ -143,6 +147,7 @@ def mark_check_dirty(composite_key: str, check_id: str) -> None:
     key = (composite_key, check_id)
     reschedule_check(composite_key, check_id)
     _last_notified_check_status.pop(key, None)
+    _delivering.pop(key, None)
     for direction in ("down", "up"):
         _last_check_notification_time.pop((composite_key, check_id, direction), None)
 
@@ -185,7 +190,7 @@ def _retry_history_deletes(stats_repo, checks_getter) -> None:
 def _drop_state_where(should_drop: Callable[[tuple], bool]) -> None:
     """Delete entries from every per-check state dict whose key matches a predicate.
 
-    All four state dicts are keyed by a tuple whose first two elements are
+    All state dicts are keyed by a tuple whose first two elements are
     (composite_key, check_id); the predicate only ever inspects those, so it applies
     uniformly to the 2-tuple dicts and the 3-tuple notification-time dict.
 
@@ -200,6 +205,7 @@ def _drop_state_where(should_drop: Callable[[tuple], bool]) -> None:
     states: tuple[dict[Any, Any], ...] = (
         _next_run_at,
         _last_notified_check_status,
+        _delivering,
         _last_ssl_alert_at,
         _last_check_notification_time,
     )
@@ -654,6 +660,22 @@ def _cooldown_ok(key: tuple[str, str], direction: str, now_wall: float) -> bool:
     return last is None or (now_wall - last) >= CHECK_NOTIFICATION_COOLDOWN_SECONDS
 
 
+async def _deliver_reachability(
+    keys: list[tuple[str, str]], direction: str, now: float, notification: Awaitable[bool],
+) -> None:
+    """Settle confirmed up/down messages for checks that still exist unchanged."""
+    _delivering.update(dict.fromkeys(keys))
+    try:
+        if await notification:
+            for key in keys:
+                if key in _delivering:
+                    _last_notified_check_status[key] = "ok" if direction == "up" else "failed"
+                    _last_check_notification_time[(*key, direction)] = now
+    finally:
+        for key in keys:
+            _delivering.pop(key, None)
+
+
 async def _process_alerts(
     bot: Bot,
     admin_ids: list[int],
@@ -713,13 +735,11 @@ async def _process_alerts(
         key = (server.composite_key, check.check_id)
         if not _next_run_at.get(key):
             continue
-        delivered = await send_check_up_notification(
-            bot, admin_ids, server.name, _describe_check(check, server)
+        await _deliver_reachability(
+            [key], "up", now_wall,
+            send_check_up_notification(bot, admin_ids, server.name, _describe_check(check, server)),
         )
         heartbeat()
-        if delivered and _next_run_at.get(key):
-            _last_notified_check_status[key] = "ok"
-            _last_check_notification_time[(key[0], key[1], "up")] = now_wall
 
     for server, check, outcome in ssl_events:
         key = (server.composite_key, check.check_id)
@@ -759,27 +779,21 @@ async def _send_down_events(
 
     if len(down_events) > ROLLUP_THRESHOLD:
         sample = [f"{s.name} — {_describe_check(c, s)}" for s, c, _ in down_events[:ROLLUP_THRESHOLD]]
-        delivered = await send_checks_rollup_notification(
-            bot, admin_ids, len(down_events), sample
+        await _deliver_reachability(
+            [(s.composite_key, c.check_id) for s, c, _ in down_events], "down", now_wall,
+            send_checks_rollup_notification(bot, admin_ids, len(down_events), sample),
         )
         heartbeat()
-        if delivered:
-            for server, check, _ in down_events:
-                key = (server.composite_key, check.check_id)
-                if not _next_run_at.get(key):
-                    continue
-                _last_notified_check_status[key] = "failed"
-                _last_check_notification_time[(key[0], key[1], "down")] = now_wall
         return
 
     for server, check, outcome in down_events:
         key = (server.composite_key, check.check_id)
         if not _next_run_at.get(key):
             continue
-        delivered = await send_check_down_notification(
-            bot, admin_ids, server.name, _describe_check(check, server), outcome.error
+        await _deliver_reachability(
+            [key], "down", now_wall,
+            send_check_down_notification(
+                bot, admin_ids, server.name, _describe_check(check, server), outcome.error
+            ),
         )
         heartbeat()
-        if delivered and _next_run_at.get(key):
-            _last_notified_check_status[key] = "failed"
-            _last_check_notification_time[(key[0], key[1], "down")] = now_wall

@@ -236,7 +236,12 @@ async def _notify_transition(
         )
     if not delivered:
         logger.warning("%s alert for %s not delivered, will retry", direction, server_key)
-    elif _current_target(servers_repo, server_key, result) is not None:
+        return
+
+    # Delivery is a fact about this server, even if its address changed
+    # during the send. Removal and recreation start a new lifetime.
+    current = servers_repo.get_by_composite_key(server_key)
+    if current and current.composite_key == server_key and current.added_at == server.added_at:
         _record_notification_sent(server_key, direction)
         _last_notified_status[server_key] = result.current_status
 

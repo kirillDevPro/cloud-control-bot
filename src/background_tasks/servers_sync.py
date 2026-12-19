@@ -747,19 +747,6 @@ async def servers_sync_task(
                             exc_info=True,
                         )
 
-                    # Send a notification about the new server
-                    try:
-                        await send_server_added_notification(
-                            bot=bot,
-                            admin_ids=admin_ids,
-                            server_name=server.name,
-                            server_ip=server.ip,
-                            provider_name=server.provider.value,
-                            region=server.region,
-                        )
-                    except Exception as e:
-                        logger.error(f"Failed to send notification for added server: {e}")
-
                 # Process removed servers
                 for server in removed_servers:
                     composite_key = server.composite_key
@@ -784,18 +771,6 @@ async def servers_sync_task(
                             f"Failed to tombstone statistics for {composite_key}: {e}",
                             exc_info=True,
                         )
-
-                    # Send a removal notification
-                    try:
-                        await send_server_removed_notification(
-                            bot=bot,
-                            admin_ids=admin_ids,
-                            server_name=server.name,
-                            server_ip=server.ip,
-                            provider_name=server.provider.value,
-                        )
-                    except Exception as e:
-                        logger.error(f"Failed to send notification for removed server: {e}")
 
                 # Apply address and monitoring eligibility changes.
                 for server, old_ip in ip_changed_servers:
@@ -826,6 +801,37 @@ async def servers_sync_task(
                             f"Failed to update monitoring for {composite_key} after IP change: {e}",
                             exc_info=True,
                         )
+
+                # Finish the entire worker reconciliation before any Telegram
+                # flood-control wait can delay a replacement worker.
+                for server in added_servers:
+                    if not server.enabled:
+                        continue
+                    # Send a notification about the new server
+                    try:
+                        await send_server_added_notification(
+                            bot=bot,
+                            admin_ids=admin_ids,
+                            server_name=server.name,
+                            server_ip=server.ip,
+                            provider_name=server.provider.value,
+                            region=server.region,
+                        )
+                    except Exception as e:
+                        logger.error(f"Failed to send notification for added server: {e}")
+
+                for server in removed_servers:
+                    # Send a removal notification
+                    try:
+                        await send_server_removed_notification(
+                            bot=bot,
+                            admin_ids=admin_ids,
+                            server_name=server.name,
+                            server_ip=server.ip,
+                            provider_name=server.provider.value,
+                        )
+                    except Exception as e:
+                        logger.error(f"Failed to send notification for removed server: {e}")
 
                 # Physically purge the statistics of servers tombstoned past the grace
                 # window. Driven from here rather than from a statistics writer: removing
