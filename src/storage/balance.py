@@ -246,6 +246,7 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
         """
         super().__init__(file_path)
         self._history_lock = threading.Lock()
+        self._recovery_backup: Path | None = None
 
     def _get_empty_data(self) -> list:
         """Return an empty list for initialization."""
@@ -278,7 +279,7 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
             data = [data] if "provider_type" in data else list(data.values())
         records: list[BalanceRecord] = []
         for row in data:
-            if isinstance(row, dict):
+            if isinstance(row, dict) and "timestamp" in row:
                 try:
                     records.append(self._deserialize_record(row))
                     continue
@@ -292,10 +293,14 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
     def _replace_history(self, records: list[BalanceRecord], damaged: bool) -> None:
         if damaged:
             try:
-                backup_corrupt_file(self.file_path, keep_source=True)
+                previous = self._recovery_backup
+                if (previous is None or not previous.is_file()
+                        or previous.read_bytes() != self.file_path.read_bytes()):
+                    self._recovery_backup = backup_corrupt_file(self.file_path, keep_source=True)
             except OSError as exc:
                 raise FileStorageError(f"Cannot preserve balance history: {exc}") from exc
         self._write_json([r.model_dump() for r in records])
+        self._recovery_backup = None
 
     def add_record(self, record: BalanceRecord) -> None:
         """Append one reading without retaining invalid or non-finite historical rows."""
@@ -488,7 +493,11 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
         ]
         deposit_date = records[-1].last_payment_date if records else None
         if deposit_date and deposit_date.tzinfo:
-            deposit_date = deposit_date.astimezone().replace(tzinfo=None)
+            try:
+                deposit_date = deposit_date.astimezone().replace(tzinfo=None)
+            except (ValueError, OverflowError, OSError):
+                logger.warning("Ignoring unrepresentable payment time")
+                deposit_date = None
         start_date = max(deposit_date, max_period_start) if deposit_date else max_period_start
         records = [r for r in records if r.timestamp >= start_date]
 

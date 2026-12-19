@@ -55,6 +55,7 @@ async def _maybe_alert_low_balance(
     balance_record: "BaseBalanceRecord",  # type: ignore  # noqa: F821
     current_value: float,
     threshold: float,
+    history_current: bool = True,
 ) -> None:
     """Send a low-balance alert for one provider, respecting the 24h anti-flap cooldown.
 
@@ -71,6 +72,7 @@ async def _maybe_alert_low_balance(
         balance_record: The fetched balance record (prepaid records log extra detail).
         current_value: The effective balance compared against the threshold, in USD.
         threshold: The active threshold in USD.
+        history_current: Whether the forecast can include this sample.
 
     Returns:
         None.
@@ -94,13 +96,14 @@ async def _maybe_alert_low_balance(
             f"Low balance detected for {alias}: ${current_value:.2f} < ${threshold:.2f}"
         )
 
-    try:
-        days_left = await asyncio.to_thread(
-            balance_repo.estimate_days_until_empty, provider_alias=alias,
-        )
-    except Exception:
-        logger.exception("Forecast unavailable for %s, sending the measured balance", alias)
-        days_left = None
+    days_left = None
+    if history_current:
+        try:
+            days_left = await asyncio.to_thread(
+                balance_repo.estimate_days_until_empty, provider_alias=alias,
+            )
+        except Exception:
+            logger.exception("Forecast unavailable for %s, sending the measured balance", alias)
     delivered = await send_low_balance_notification(
         bot=bot,
         admin_ids=admin_ids,
@@ -202,9 +205,11 @@ async def balance_checker(
                         # Save to history (polymorphic call)
                         # Offload blocking JSON I/O so it doesn't stall the event loop.
                         # History is saved regardless of the alert on/off switch.
+                        history_current = False
                         if provider.should_save_balance_history():
                             try:
                                 await asyncio.to_thread(balance_repo.add_record, balance_record)
+                                history_current = True
                             except Exception:
                                 logger.exception("Cannot save balance history for %s", alias)
 
@@ -227,6 +232,7 @@ async def balance_checker(
                                         balance_record=balance_record,
                                         current_value=current_value,
                                         threshold=threshold,
+                                        history_current=history_current,
                                     )
                             else:
                                 # Balance recovered above the threshold: re-arm so the

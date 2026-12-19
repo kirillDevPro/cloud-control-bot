@@ -19,7 +19,11 @@ def backup_corrupt_file(path: Path, *, keep_source: bool = False) -> Path:
     backup = path.with_suffix(f".{stamp}_{uuid4().hex}.backup")
     if keep_source:
         # A partial recovery must leave the input in place if replacement fails.
-        shutil.copyfile(path, backup)
+        try:
+            shutil.copyfile(path, backup)
+        except OSError:
+            backup.unlink(missing_ok=True)
+            raise
     else:
         path.rename(backup)
     logger.warning("Preserved corrupt file at %s", backup)
