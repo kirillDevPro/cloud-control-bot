@@ -101,6 +101,13 @@ class _ChatIsolation(BaseEventIsolation):
         self._locks.clear()
 
 
+async def _leave_previous_prompt(handler, event, data):
+    """Navigation in a settings or checks keyboard ends any earlier text input."""
+    if data.get("raw_state") is not None:
+        await data["state"].clear()
+    return await handler(event, data)
+
+
 def create_dispatcher(settings: Settings) -> Dispatcher:
     """
     Create and configure the dispatcher.
@@ -122,7 +129,11 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
     Returns:
         Dispatcher: Configured dispatcher
     """
-    dp = Dispatcher(events_isolation=_ChatIsolation())
+    # Install aiogram's FSM selectively. Text filters need the state before
+    # routing. Buttons need it only in routers that can change the prompt.
+    # A slow provider call must not hold the conversation lock.
+    dp = Dispatcher(disable_fsm=True, events_isolation=_ChatIsolation())
+    dp.message.outer_middleware(dp.fsm)
 
     # CRITICAL: Middleware must be registered BEFORE routers!
     admin_ids = settings.get_admin_ids_list()
@@ -141,6 +152,9 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
     language_middleware = LanguageMiddleware()
     dp.message.middleware(language_middleware)
     dp.callback_query.middleware(language_middleware)
+    for router in (settings_router, checks_router):
+        router.callback_query.middleware(dp.fsm)
+        router.callback_query.middleware(_leave_previous_prompt)
 
     # Register routers
     logger.info("Registering routers...")

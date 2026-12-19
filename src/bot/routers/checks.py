@@ -233,11 +233,11 @@ async def _start_wizard(
     server = await resolve_server(callback, servers_repo, prefix)
     if not server:
         return
-    await state.set_state(first_state)
-    await state.update_data(server_key=server.composite_key, check_type=check_type.value)
-    await safe_edit_message(
+    if await safe_edit_message(
         callback, _(prompt_key), get_check_input_cancel_keyboard(server.composite_key)
-    )
+    ):
+        await state.set_data({"server_key": server.composite_key, "check_type": check_type.value})
+        await state.set_state(first_state)
     await callback.answer()
 
 

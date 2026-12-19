@@ -419,6 +419,6 @@ async def callback_custom_threshold(callback: CallbackQuery, state: FSMContext) 
     Returns:
         None.
     """
-    await state.set_state(BalanceThresholdForm.waiting_for_value)
-    await safe_edit_message(callback, _balance_prompt_text(), get_balance_threshold_cancel_keyboard())
+    if await safe_edit_message(callback, _balance_prompt_text(), get_balance_threshold_cancel_keyboard()):
+        await state.set_state(BalanceThresholdForm.waiting_for_value)
     await callback.answer()

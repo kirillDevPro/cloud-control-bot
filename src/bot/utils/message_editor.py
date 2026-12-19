@@ -24,7 +24,7 @@ async def safe_edit_message(
     content in ``message.rich_message`` (parsed ``RichBlock`` structures), not in
     ``message.html_text``, so the new HTML cannot be compared against it
     reliably. The edit is therefore always attempted and Telegram's own "message
-    is not modified" response is treated as a no-op (returns ``False``), which
+    is not modified" response is treated as a successful no-op, which
     yields the same result the old pre-check did — just one API round-trip later.
 
     Args:
@@ -33,8 +33,8 @@ async def safe_edit_message(
         new_markup: The new inline keyboard (optional).
 
     Returns:
-        bool: True if the message was edited; False if it was skipped (the
-            message is inaccessible, unchanged, or no longer exists).
+        bool: True if the requested screen is visible (including unchanged
+            content). False if the message is inaccessible or missing.
 
     Raises:
         TelegramBadRequest: Re-raised for errors other than "message is not
@@ -55,7 +55,7 @@ async def safe_edit_message(
 
         # Identical content/markup: Telegram rejects the edit — treat as a no-op.
         if "message is not modified" in error_msg:
-            return False
+            return True
 
         if "message to edit not found" in error_msg:
             logger.warning(f"Message to edit not found (callback: {callback.data})")
