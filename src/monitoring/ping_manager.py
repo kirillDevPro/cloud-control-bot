@@ -3,8 +3,8 @@
 import logging
 from dataclasses import dataclass
 from datetime import datetime
-from multiprocessing import Event, Lock, Manager, Process, Queue
-from multiprocessing.synchronize import Event as EventType
+from multiprocessing import Lock, Manager, Process, Queue, Semaphore
+from multiprocessing.synchronize import Semaphore as SemaphoreType
 from queue import Empty as QueueEmpty
 
 from ..config import Settings
@@ -24,7 +24,7 @@ class WorkerInfo:
         server_id: Composite key of the monitored server.
         process: Multiprocessing process that performs ping checks.
         started_at: Time the current worker process was started.
-        stop_event: Per-worker event used to request graceful shutdown.
+        stop_signal: One-way semaphore used to request graceful shutdown.
         restart_count: Consecutive successful restarts since the last healthy reset.
         last_restart: Time of the last successful restart, if any.
     """
@@ -32,7 +32,7 @@ class WorkerInfo:
     server_id: str
     process: Process
     started_at: datetime
-    stop_event: EventType  # Per-worker stop_event dedicated to this worker
+    stop_signal: SemaphoreType  # Per-worker stop_signal dedicated to this worker
     restart_count: int = 0
     last_restart: datetime | None = None
 
@@ -116,8 +116,8 @@ class PingManager:
         # Lock guarding read-modify-write operations on shared_state
         self.shared_state_lock = Lock()
 
-        # NOTE: stop_event is now created per worker in
-        # WorkerInfo.stop_event (see start_worker())
+        # NOTE: stop_signal is now created per worker in
+        # WorkerInfo.stop_signal (see start_worker())
 
         # Flag preventing a double manager.shutdown() call
         self._manager_closed = False
@@ -209,9 +209,11 @@ class PingManager:
             logger.warning(f"Worker for {composite_key} already running")
             return
 
-        # Create a PER-WORKER stop_event for this worker.
+        # Create a PER-WORKER stop_signal for this worker.
         # This prevents stop_worker() on one worker from stopping ALL workers.
-        worker_stop_event = Event()
+        # A dead process cannot acknowledge a multiprocessing.Event notification.
+        # This semaphore has one consumer and release() never waits for it.
+        worker_stop_signal = Semaphore(0)
 
         # Resolve provider_alias for the composite key (effective_alias handles legacy)
         provider_alias = server.effective_alias
@@ -226,7 +228,7 @@ class PingManager:
                 self.ping_results_queue,
                 self.shared_state,
                 self.shared_state_lock,
-                worker_stop_event,  # Per-worker stop_event
+                worker_stop_signal,  # Per-worker stop_signal
                 self.settings.PING_INTERVAL,
                 self.settings.PING_TIMEOUT,
                 self.settings.PING_ATTEMPTS,
@@ -237,12 +239,12 @@ class PingManager:
         # Start the process
         process.start()
 
-        # CRITICAL: register the worker under its composite key with its own stop_event
+        # CRITICAL: register the worker under its composite key with its own stop_signal
         self.workers[composite_key] = WorkerInfo(
             server_id=composite_key,
             process=process,
             started_at=datetime.now(),
-            stop_event=worker_stop_event,
+            stop_signal=worker_stop_signal,
         )
 
         logger.debug(f"Worker started for {composite_key} ({server.name}), " f"PID={process.pid}")
@@ -252,7 +254,7 @@ class PingManager:
         """
         Cascade process shutdown: graceful join -> terminate -> kill -> zombie check.
 
-        Assumes the worker's stop_event has already been set by the caller, so it
+        Assumes the worker's stop_signal has already been released by the caller, so it
         starts by waiting for voluntary termination.
 
         Args:
@@ -320,8 +322,8 @@ class PingManager:
 
         logger.info(f"Stopping worker for {server_id}, PID={process.pid}")
 
-        # Graceful shutdown via the PER-WORKER stop_event, then the termination cascade
-        worker_info.stop_event.set()
+        # Graceful shutdown via the PER-WORKER stop_signal, then the termination cascade
+        worker_info.stop_signal.release()
         self._terminate_process(process, server_id, timeout)
 
         # Remove from the workers registry
@@ -518,7 +520,7 @@ class PingManager:
         Gracefully shut down all worker processes.
 
         Operation order to avoid deadlocks:
-        1. Signal ALL workers (set their stop_event)
+        1. Signal ALL workers (release their stop_signal)
         2. Drain the queues (prevents deadlock on join)
         3. Wait for the processes to finish
         4. Close resources
@@ -540,9 +542,9 @@ class PingManager:
         logger.info(f"Shutting down {len(self.workers)} worker processes")
 
         try:
-            # 1. Signal ALL workers AT ONCE (per-worker stop_event)
+            # 1. Signal ALL workers AT ONCE (per-worker stop_signal)
             for worker_info in self.workers.values():
-                worker_info.stop_event.set()
+                worker_info.stop_signal.release()
 
             # 2. Drain the queues BEFORE join (prevents deadlock)
             self._drain_queues()
@@ -552,7 +554,7 @@ class PingManager:
                 worker_info = self.workers[server_id]
                 process = worker_info.process
 
-                # stop_event was already set above for all workers
+                # stop_signal was already released above for all workers
                 self._terminate_process(process, server_id, timeout)
 
                 del self.workers[server_id]

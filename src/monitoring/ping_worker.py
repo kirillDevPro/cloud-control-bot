@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 from multiprocessing import Queue
 from multiprocessing.managers import DictProxy
-from multiprocessing.synchronize import Event as EventType
+from multiprocessing.synchronize import Semaphore as SemaphoreType
 from queue import Full
 
 import ping3
@@ -94,7 +94,7 @@ def ping_worker_function(
     ping_results_queue: Queue,
     shared_state: DictProxy,
     shared_state_lock,  # multiprocessing.Lock
-    stop_event: EventType,
+    stop_signal: SemaphoreType,
     ping_interval: int,
     ping_timeout: int,
     ping_attempts: int,
@@ -104,7 +104,7 @@ def ping_worker_function(
 
     The worker performs an ICMP ping at the configured interval and pushes the
     results to the main process through a queue, maintaining the server's
-    current status in the shared state and exiting cleanly when stop_event is set.
+    current status in the shared state and exiting cleanly when stop_signal is released.
 
     Args:
         server_id: Server identifier.
@@ -114,7 +114,7 @@ def ping_worker_function(
         ping_results_queue: Queue for sending ping results to the main process.
         shared_state: Shared state mapping (Manager.dict / DictProxy).
         shared_state_lock: Lock guarding read-modify-write operations on shared_state.
-        stop_event: Event signalling a graceful shutdown.
+        stop_signal: Per-worker semaphore signalling a graceful shutdown.
         ping_interval: Interval between pings, in seconds.
         ping_timeout: Timeout per attempt, in seconds.
         ping_attempts: Number of ICMP echo attempts per ping cycle (passed to
@@ -165,7 +165,7 @@ def ping_worker_function(
 
     try:
         # Worker main loop
-        while not stop_event.is_set():
+        while not stop_signal.acquire(False):
             # Run the ping
             ping_start_time = datetime.now()
             worker_logger.debug(f"Starting ping to {server_ip}")
@@ -229,8 +229,8 @@ def ping_worker_function(
                         worker_logger.warning(
                             f"Queue full, retry {attempt + 1}/{max_queue_retries} in {delay}s"
                         )
-                        if stop_event.wait(delay):
-                            break
+                        if stop_signal.acquire(timeout=delay):
+                            return
                     else:
                         worker_logger.error(
                             f"Queue full after {max_queue_retries} retries, result DROPPED! "
@@ -241,7 +241,7 @@ def ping_worker_function(
                     break  # Unknown error - do not retry
 
             # Wake immediately when a sync replaces or removes this worker.
-            if stop_event.wait(ping_interval):
+            if stop_signal.acquire(timeout=ping_interval):
                 break
 
     except Exception as e:

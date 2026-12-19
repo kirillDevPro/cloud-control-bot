@@ -378,6 +378,22 @@ async def _authorize_removals(
     return authorized
 
 
+def _update_tombstones(
+    stats_repo: SqliteStatisticsRepository, added: list[str], removed: list[str],
+) -> None:
+    """Apply the full persisted fleet delta before starting worker reconciliation."""
+    if added:
+        try:
+            stats_repo.unmark_servers_deleted(added)
+        except Exception:
+            logger.exception("Failed to restore statistics of returning servers")
+    for key in removed:
+        try:
+            stats_repo.mark_server_deleted(key)
+        except Exception:
+            logger.exception("Failed to tombstone statistics for %s", key)
+
+
 async def servers_sync_task(
     bot: Bot,
     provider_manager: Any,  # ProviderManager
@@ -705,24 +721,19 @@ async def servers_sync_task(
                         f"providers: {list(skipped_aliases)}"
                     )
 
-                # Every added server exists again, so drop its tombstone — one batched
-                # write for the whole set, before anything below can fail per server.
-                if added_servers:
+                # The JSON write has committed. This removal delta will no
+                # longer be available next cycle, even after a supervisor restart.
+                if added_servers or removed_servers:
+                    update = asyncio.create_task(asyncio.to_thread(
+                        _update_tombstones, stats_repo,
+                        [s.composite_key for s in added_servers],
+                        [s.composite_key for s in removed_servers],
+                    ))
                     try:
-                        revived = await asyncio.to_thread(
-                            stats_repo.unmark_servers_deleted,
-                            [server.composite_key for server in added_servers],
-                        )
-                        if revived:
-                            logger.info(
-                                f"{revived} servers returned within the grace window; their "
-                                f"statistics history is preserved"
-                            )
-                    except Exception as e:
-                        logger.error(
-                            f"Failed to clear statistics tombstones for returning servers: {e}",
-                            exc_info=True,
-                        )
+                        await asyncio.shield(update)
+                    except asyncio.CancelledError:
+                        await update
+                        raise
 
                 # Keep registry mutations on the event loop, but yield between
                 # processes so a large sync cannot monopolize polling and IPC.
@@ -765,18 +776,7 @@ async def servers_sync_task(
                             exc_info=True,
                         )
 
-                    # A fast, already-completed file operation need not yield.
                     await asyncio.sleep(0)
-                    # Tombstone the statistics instead of deleting them now: the removal may
-                    # still turn out to be a provider glitch that the guards did not catch,
-                    # and a server that comes back within the grace window keeps its history.
-                    try:
-                        await asyncio.to_thread(stats_repo.mark_server_deleted, composite_key)
-                    except Exception as e:
-                        logger.error(
-                            f"Failed to tombstone statistics for {composite_key}: {e}",
-                            exc_info=True,
-                        )
 
                 # Apply address and monitoring eligibility changes.
                 for index, (server, old_ip) in enumerate(ip_changed_servers):
