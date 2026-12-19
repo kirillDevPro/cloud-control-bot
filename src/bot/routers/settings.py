@@ -132,12 +132,27 @@ def _balance_invalid_text() -> str:
     return blocks(_("settings.balance_prompt_title"), _("settings.balance_invalid"))
 
 
+@settings_router.message(Command("language"))
+async def cmd_language(message: Message, language: str, state: FSMContext) -> None:
+    """Handle the /language command: jump straight to the language section.
+
+    Args:
+        message: Incoming /language command message.
+        state: Current conversation, including any interrupted wizard.
+        language: The user's active language (injected by LanguageMiddleware).
+
+    Returns:
+        None.
+    """
+    await state.clear()
+    await show_screen(message, _language_text(language), get_language_keyboard(language))
+
+
 @settings_router.message(BalanceThresholdForm.waiting_for_value)
 async def on_custom_threshold_input(message: Message, state: FSMContext) -> None:
     """Handle the custom threshold the admin types (modal input state).
 
-    Registered before the menu-button handlers so it intercepts EVERY message while
-    waiting for the value:
+    Registered after commands and before the menu handlers, so while awaiting input:
     - a valid positive number is saved (which also enables alerts), then the section
       is re-shown;
     - a main-menu button tap cancels the flow and returns to the main menu (so a tap
@@ -186,31 +201,19 @@ async def on_custom_threshold_input(message: Message, state: FSMContext) -> None
 
 
 @settings_router.message(MainMenuButton("menu.settings"))
-async def cmd_settings(message: Message) -> None:
+async def cmd_settings(message: Message, state: FSMContext) -> None:
     """Handle the Settings reply-keyboard button: show the settings hub.
 
     Args:
         message: Incoming reply-keyboard tap message.
+        state: Current conversation, including any interrupted check wizard.
 
     Returns:
         None.
     """
+    await state.clear()
     # Sent as the single live section screen (deletes this chat's previous one).
     await show_screen(message, _menu_text(), get_settings_menu_keyboard())
-
-
-@settings_router.message(Command("language"))
-async def cmd_language(message: Message, language: str) -> None:
-    """Handle the /language command: jump straight to the language section.
-
-    Args:
-        message: Incoming /language command message.
-        language: The user's active language (injected by LanguageMiddleware).
-
-    Returns:
-        None.
-    """
-    await show_screen(message, _language_text(language), get_language_keyboard(language))
 
 
 @settings_router.callback_query(F.data == "settings_lang")

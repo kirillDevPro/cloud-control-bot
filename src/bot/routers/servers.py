@@ -598,7 +598,8 @@ async def callback_server_cancel(
     if not server:
         return
 
-    await callback.answer(_("srv.operation_cancelled"))
+    # A previous confirmation may already have reached the provider.
+    await callback.answer()
     await render_server_control(
         callback, server, provider_manager.get_provider(server.effective_alias), shared_state
     )

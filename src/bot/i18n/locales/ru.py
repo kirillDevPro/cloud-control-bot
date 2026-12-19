@@ -169,7 +169,6 @@ MESSAGES: dict[str, str] = {
     'srv.rebooting': '⏳ Перезагружаю сервер...',
     'srv.shutting_down': '⏳ Выключаю сервер (ACPI)...',
     'srv.performing_operation': '⏳ Выполняю операцию...',
-    'srv.operation_cancelled': '❌ Операция отменена',
     'srv.refreshing_data': '⏳ Обновляю данные...',
     # bal
     'bal.provider_not_found': '❌ <b>Провайдер не найден</b>',

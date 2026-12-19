@@ -1,10 +1,16 @@
 """Factory functions for the Telegram bot and dispatcher."""
 
+import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from weakref import WeakValueDictionary
+
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
+from aiogram.fsm.storage.base import BaseEventIsolation, StorageKey
 from aiogram.types import ErrorEvent
 
 from ..config import Settings
@@ -75,6 +81,26 @@ async def _on_unhandled_error(event: ErrorEvent) -> None:
     )
 
 
+class _ChatIsolation(BaseEventIsolation):
+    """Serialize each conversation before aiogram reads the wizard state.
+
+    The FSM middleware also sees non-admin traffic. Retain a lock only while
+    a handler or waiter is using it, so unrelated chats leave no lock behind.
+    """
+
+    def __init__(self) -> None:
+        self._locks: WeakValueDictionary[StorageKey, asyncio.Lock] = WeakValueDictionary()
+
+    @asynccontextmanager
+    async def lock(self, key: StorageKey) -> AsyncIterator[None]:
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            yield
+
+    async def close(self) -> None:
+        self._locks.clear()
+
+
 def create_dispatcher(settings: Settings) -> Dispatcher:
     """
     Create and configure the dispatcher.
@@ -96,7 +122,7 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
     Returns:
         Dispatcher: Configured dispatcher
     """
-    dp = Dispatcher()
+    dp = Dispatcher(events_isolation=_ChatIsolation())
 
     # CRITICAL: Middleware must be registered BEFORE routers!
     admin_ids = settings.get_admin_ids_list()
@@ -120,17 +146,13 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
     logger.info("Registering routers...")
     dp.include_router(start_router)
     dp.include_router(settings_router)
+    # Active check forms must see menu taps before the normal menu handlers.
+    # The settings entry point above also clears any outstanding form.
+    dp.include_router(checks_router)
     dp.include_router(monitoring_router)
     dp.include_router(servers_router)
     dp.include_router(balance_router)
-    # After servers_router (its "Checks" button lives on the server-control screen) and
-    # after settings_router (so the check-wizard FSM message handlers, scoped to CheckForm
-    # states, never outrank the settings FSM handler).
-    dp.include_router(checks_router)
-    logger.info(
-        "Routers registered: start_router, settings_router, monitoring_router, "
-        "servers_router, balance_router, checks_router"
-    )
+    logger.info("Registered %d routers", len(dp.sub_routers))
 
     # Global fallback error handler (backstops the un-decorated entry-point handlers)
     dp.errors.register(_on_unhandled_error)

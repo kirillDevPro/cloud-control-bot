@@ -3,6 +3,7 @@
 import logging
 from aiogram import Router
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
 from ..i18n import _
@@ -16,7 +17,7 @@ start_router = Router(name="start")
 
 
 @start_router.message(Command("start"))
-async def cmd_start(message: Message) -> None:
+async def cmd_start(message: Message, state: FSMContext) -> None:
     """
     Handle the /start command.
 
@@ -25,8 +26,10 @@ async def cmd_start(message: Message) -> None:
 
     Args:
         message: Incoming message carrying the /start command.
+        state: Current conversation, including any interrupted wizard.
 
     Returns:
         None.
     """
+    await state.clear()
     await answer_rich(message, _("start.welcome"), get_main_menu_keyboard())
