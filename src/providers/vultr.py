@@ -45,7 +45,7 @@ def _describe_body(data: Any) -> str:
     return f"{type(data).__name__}"
 
 
-class VultrProvider(BaseProvider, HttpClientMixin, RetryMixin):
+class VultrProvider(HttpClientMixin, BaseProvider, RetryMixin):
     """
     Provider for working with the Vultr API v2.
 

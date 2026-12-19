@@ -264,15 +264,11 @@ class ProviderManager:
         Only successfully closed providers are removed from the registry;
         providers whose close() raised are left in place and logged.
         """
-        exceptions = []
-        successfully_closed = []
-
         # Iterate over a copy of the keys so we can safely delete while iterating
         for alias in list(self._providers.keys()):
             provider, config = self._providers[alias]
             try:
                 await provider.close()
-                successfully_closed.append(alias)
                 # Remove from the type index
                 if alias in self._by_type[config.type]:
                     self._by_type[config.type].remove(alias)
@@ -280,7 +276,6 @@ class ProviderManager:
                 del self._providers[alias]
             except Exception as e:
                 logger.error(f"Failed to close provider '{alias}': {e}")
-                exceptions.append((alias, e))
 
         # Check whether any providers remain unclosed
         if self._providers:
@@ -289,9 +284,6 @@ class ProviderManager:
                 f"Failed to close {len(self._providers)} provider(s): {unclosed}. "
                 f"HTTP sessions may remain open."
             )
-
-        if exceptions:
-            logger.error(f"Encountered {len(exceptions)} error(s) during provider shutdown")
 
     def __repr__(self) -> str:
         """Return a string representation of the manager listing its provider aliases."""

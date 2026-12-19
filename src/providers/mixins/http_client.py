@@ -18,7 +18,7 @@ class HttpClientMixin:
     pattern. Providers must define the base_url and headers properties.
 
     Usage example:
-        class VultrProvider(BaseProvider, HttpClientMixin):
+        class VultrProvider(HttpClientMixin, BaseProvider):
             @property
             def base_url(self) -> str:
                 return "https://api.vultr.com/v2"
@@ -106,7 +106,7 @@ class HttpClientMixin:
 
     async def close(self) -> None:
         """Close the HTTP client."""
-        if self._client:
+        if self._client is not None:
             await self._client.aclose()
             self._client = None
 

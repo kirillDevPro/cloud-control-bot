@@ -66,7 +66,8 @@ placeholder mismatch between locales.
 
 ## Adding a new provider
 
-1. Create a subclass of `BaseProvider, RetryMixin, HttpClientMixin` in `src/providers/`.
+1. Define your provider in `src/providers/`. For an HTTP provider, inherit from
+   `HttpClientMixin, BaseProvider, RetryMixin` in that order so shutdown closes the client.
 2. Implement `get_servers()`, `start_server()`, `stop_server()`, `reboot_server()`,
    `shutdown_server()`, and optionally `get_balance()`.
 3. Add the type to the `ProviderType` enum (`src/models/provider.py`) and register it in

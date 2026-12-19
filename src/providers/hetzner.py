@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 MAX_PAGINATION_PAGES = 1000  # Maximum pages during pagination (guard against API errors)
 
 
-class HetznerProvider(BaseProvider, HttpClientMixin, RetryMixin):
+class HetznerProvider(HttpClientMixin, BaseProvider, RetryMixin):
     """
     Provider for working with the Hetzner Cloud API.
 
