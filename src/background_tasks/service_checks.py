@@ -76,6 +76,9 @@ MAX_PENDING_RESULTS = 5000
 # Only worker threads take this lock. Serialize the final eligibility check and
 # the batch write with history deletion, including an already running flush.
 _history_lock = threading.Lock()
+# Failed deletes are retried even when the last configured check has gone.
+# Like pending writes, retries are process-local and bounded during DB outages.
+_pending_deletes: dict[tuple[str, str, str], None] = {}
 
 # --- Per-check state (module-level; single-process, main-process only) ---
 
@@ -145,10 +148,33 @@ def forget_check(composite_key: str, check_id: str) -> None:
     _next_run_at.pop((composite_key, check_id), None)
 
 
-def delete_check_history(stats_repo, server: Server, check_id: str) -> bool:
+def delete_check_history(stats_repo, server: Server, check_id: str) -> None:
     """Delete after any in-flight batch finishes. Call from a worker thread."""
+    key = (server.id, server.effective_alias, check_id)
     with _history_lock:
-        return stats_repo.delete_check_state(server.id, server.effective_alias, check_id)
+        if stats_repo.delete_check_state(*key):
+            _pending_deletes.pop(key, None)
+            return
+        _pending_deletes[key] = None
+        logger.warning("Check history deletion deferred for %s / %s", server.composite_key, check_id)
+        if len(_pending_deletes) > MAX_PENDING_RESULTS:
+            oldest = next(iter(_pending_deletes))
+            del _pending_deletes[oldest]
+            logger.error("Too many pending check deletions; dropped retry for %s", oldest)
+
+
+def _retry_history_deletes(stats_repo, checks_getter) -> None:
+    """Keep live definitions safe and stop on the first repeated DB failure."""
+    with _history_lock:
+        live = {
+            (ck, c.check_id) for ck, checks in checks_getter().items() for c in checks
+        }
+        for key in list(_pending_deletes):
+            server_id, alias, check_id = key
+            if (f"{alias}:{server_id}", check_id) not in live:
+                if not stats_repo.delete_check_state(*key):
+                    break
+            del _pending_deletes[key]
 
 
 def _drop_state_where(should_drop: Callable[[tuple], bool]) -> None:
@@ -475,6 +501,8 @@ async def _run_cycle(
     Returns:
         list[ServiceCheckResult]: Results retained for retry (empty on a clean DB write).
     """
+    if _pending_deletes:
+        await asyncio.to_thread(_retry_history_deletes, stats_repo, checks_getter)
     now = time.monotonic()
     config = checks_getter()
     if not config:
@@ -546,39 +574,31 @@ async def _run_cycle(
 
     ran = await asyncio.gather(*(run(s, c) for s, c in due), return_exceptions=True)
 
-    # Re-validate against FRESH state: a check deleted or DISABLED, or a server removed, mid-
-    # cycle must not have its stale in-flight result persisted or alerted — a deleted check
-    # clears its rows, and a removed server's history is tombstoned for later purge, so a
-    # late write would resurrect either. Server removal deliberately PRESERVES check config,
-    # so liveness is checked too.
-    fresh = checks_getter()
-    fresh_checks = {
-        (ck, c.check_id): c for ck, checks in fresh.items() for c in checks if c.enabled
-    }
-    fresh_servers = {s.composite_key: s for s in servers_repo.get_all()}
+    def current_results(
+        candidates: list[tuple[Server, CheckDefinition, CheckOutcome]],
+    ) -> list[tuple[Server, CheckDefinition, CheckOutcome]]:
+        """Revalidate both after probes and after the asynchronous SQLite flush."""
+        enabled = {
+            (ck, c.check_id): c for ck, checks in checks_getter().items()
+            for c in checks if c.enabled
+        }
+        addresses = {s.composite_key: s.ip for s in servers_repo.get_all()}
+        current = []
+        for server, check, outcome in candidates:
+            key = (server.composite_key, check.check_id)
+            if enabled.get(key) != check or not _next_run_at.get(key):
+                continue
+            if server.composite_key not in addresses:
+                continue
+            if check.type != CheckType.HTTP and addresses[server.composite_key] != server.ip:
+                mark_check_dirty(*key)
+                continue
+            current.append((server, check, outcome))
+        return current
 
-    results: list[tuple[Server, CheckDefinition, CheckOutcome]] = []
-    for item in ran:
-        if isinstance(item, BaseException):
-            continue
-        server, check, outcome = item
-        if outcome is None:
-            continue
-        # Skip a result whose server was removed OR whose target IP was reassigned mid-probe:
-        # a stale-IP outcome must not be persisted or alerted.
-        fresh_server = fresh_servers.get(server.composite_key)
-        if fresh_server is None:
-            continue
-        if fresh_server.ip != server.ip:
-            # The address changed under us (the deadline was already advanced before the
-            # gather); force a prompt re-probe of the NEW IP instead of waiting a full interval
-            # (up to the SSL interval), then drop the stale-IP result.
-            _next_run_at[(server.composite_key, check.check_id)] = 0.0
-            continue
-        key = (server.composite_key, check.check_id)
-        if fresh_checks.get(key) != check or not _next_run_at.get(key):
-            continue
-        results.append((server, check, outcome))
+    results = current_results([
+        item for item in ran if not isinstance(item, BaseException) and item[2] is not None
+    ])
 
     # Persist (retain-and-retry on DB error).
     for server, check, outcome in results:
@@ -602,17 +622,7 @@ async def _run_cycle(
             _flush_current, stats_repo, pending, checks_getter, servers_repo
         )
         if results:
-            enabled = {
-                (ck, c.check_id): c for ck, checks in checks_getter().items()
-                for c in checks if c.enabled
-            }
-            addresses = {s.composite_key: s.ip for s in servers_repo.get_all()}
-            results = [
-                (s, c, outcome) for s, c, outcome in results
-                if enabled.get((s.composite_key, c.check_id)) == c
-                and addresses.get(s.composite_key) == s.ip
-                and _next_run_at.get((s.composite_key, c.check_id))
-            ]
+            results = current_results(results)
 
     # Alerts, sent SEQUENTIALLY after the concurrent run (heartbeating between sends so a long
     # alert sequence cannot look like a stall).

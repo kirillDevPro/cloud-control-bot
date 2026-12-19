@@ -346,7 +346,7 @@ async def _render_detail(
     """
     server = servers_repo.get_by_composite_key(server_key)
     check = _find_check(server_key, check_id)
-    if not server or not check:
+    if not server or server.composite_key != server_key or not check:
         await callback.answer(_("checks.not_found"))
         return
     if persisted:
@@ -364,6 +364,9 @@ async def _render_detail(
         if check.type == CheckType.SSL
         else None
     )
+    server = servers_repo.get_by_composite_key(server_key)
+    if not server or server.composite_key != server_key or _find_check(server_key, check_id) != check:
+        return
     await safe_edit_message(
         callback,
         format_check_detail(server, check, stats, ssl_state),
@@ -438,14 +441,16 @@ async def callback_check_delete_confirmed(
     if persisted:
         # Never erase history if the config change was not durable.
         forget_check(server_key, check_id)
-        if not await asyncio.to_thread(delete_check_history, stats_repo, server, check_id):
-            logger.error("Failed to remove check history for %s / %s", server_key, check_id)
+    try:
+        # Acknowledge the configuration change before waiting on a busy DB.
+        await callback.answer(_("checks.deleted") if persisted else _("checks.not_saved"))
+    finally:
+        if persisted:
+            await asyncio.to_thread(delete_check_history, stats_repo, server, check_id)
 
     server = servers_repo.get_by_composite_key(server_key)
     if not server or server.composite_key != server_key:
-        await callback.answer(_("common.server_not_found"))
         return
-    await callback.answer(_("checks.deleted") if persisted else _("checks.not_saved"))
     await _show_checks_list(callback, server, shared_state)
 
 

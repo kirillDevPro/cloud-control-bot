@@ -10,11 +10,13 @@ from typing import Any
 
 from aiogram import Bot
 
+from ..models.service_check import CheckType
 from ..providers.manager import gather_server_lists
+from ..storage.service_checks_store import get_checks
 from ..storage import ServersRepository, SqliteStatisticsRepository
 from ..exceptions import is_transient_error
 from .ping_processor import forget_server
-from .service_checks import forget_server_checks
+from .service_checks import forget_server_checks, mark_check_dirty
 from ..bot.utils.power import clear_operation_cooldown
 from ..bot.notifications import (
     render_error_message,
@@ -680,10 +682,18 @@ async def servers_sync_task(
 
                 added_servers = sync_result["added_servers"]
                 removed_servers = sync_result["removed_servers"]
-                # Invalidate every button action before yielding to any notification.
+                ip_changed_servers = sync_result.get("ip_changed_servers", [])
+                # Invalidate old results before the first notification can yield.
+                # Preserve persisted definitions so a returning server resumes checks.
                 for server in removed_servers:
                     clear_operation_cooldown(server.composite_key)
-                ip_changed_servers = sync_result.get("ip_changed_servers", [])
+                    forget_server(server.composite_key)
+                    forget_server_checks(server.composite_key)
+                for server, _old_ip in ip_changed_servers:
+                    forget_server(server.composite_key)
+                    for check in get_checks(server.composite_key):
+                        if check.enabled and check.type != CheckType.HTTP:
+                            mark_check_dirty(server.composite_key, check.check_id)
 
                 # Log information about servers whose removal was skipped
                 skipped_count = sync_result.get("skipped_removal_count", 0)
@@ -773,14 +783,6 @@ async def servers_sync_task(
                             f"Failed to tombstone statistics for {composite_key}: {e}",
                             exc_info=True,
                         )
-
-                    # Drop the removed server's per-server notification state (anti-leak).
-                    forget_server(composite_key)
-                    # Drop the removed server's in-memory service-check alert/schedule
-                    # state. Deliberately NOT deleting its persisted check config: a
-                    # provider returning an erroneous empty list must not vaporize a
-                    # user's hand-built checks (they resume if the server returns).
-                    forget_server_checks(composite_key)
 
                     # Send a removal notification
                     try:
