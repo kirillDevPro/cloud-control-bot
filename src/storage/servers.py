@@ -459,6 +459,7 @@ class ServersRepository(BaseRepository[Server]):
         # public-IP check), so a monitorability flip is detected and persisted.
         return (
             old.name != new.name
+            or old.aws_service != new.aws_service
             or old.ip != new.ip
             or old.region != new.region
             or old.plan != new.plan

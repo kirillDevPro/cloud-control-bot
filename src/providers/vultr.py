@@ -451,25 +451,9 @@ class VultrProvider(BaseProvider, HttpClientMixin, RetryMixin):
         )
 
     async def shutdown_server(self, server_id: str) -> bool:
-        """
-        Gracefully shut down a server (graceful shutdown).
-
-        IMPORTANT: the Vultr API does not provide a dedicated endpoint for
-        graceful shutdown. This method uses /halt (the same as stop_server),
-        which is equivalent to poweroff.
-
-        Args:
-            server_id: Server ID
-
-        Returns:
-            bool: True if the operation succeeded, False otherwise
-        """
-        logger.info(
-            f"Gracefully shutting down server {server_id} "
-            f"(Vultr does not support graceful shutdown, using halt)..."
-        )
-        # Vultr does not distinguish shutdown from poweroff - use halt
-        return await self.stop_server(server_id)
+        """Reject graceful shutdown. A hard halt requires an explicit stop request."""
+        logger.warning("Vultr does not support graceful shutdown for %s", server_id)
+        return False
 
     async def reboot_server(self, server_id: str) -> bool:
         """Reboot a server.

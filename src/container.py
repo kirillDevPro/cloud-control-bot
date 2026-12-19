@@ -227,7 +227,7 @@ class ContainerBuilder:
         # 2. Providers
         logger.debug("Initializing providers...")
         provider_manager = ProviderManager()
-        await ContainerBuilder._init_providers(settings, provider_manager)
+        await ContainerBuilder._init_providers(settings, provider_manager, servers_repo)
 
         # 3. PingManager
         logger.debug("Initializing PingManager...")
@@ -256,6 +256,7 @@ class ContainerBuilder:
     async def _init_providers(
         settings: "Settings",
         manager: "ProviderManager",
+        servers_repo: "ServersRepository",
     ) -> None:
         """
         Initialize providers from configurations auto-discovered in the environment.
@@ -275,12 +276,13 @@ class ContainerBuilder:
         Args:
             settings: Application configuration.
             manager: Provider manager to register providers into.
+            servers_repo: Persisted server inventory for restoring AWS service identities.
 
         Returns:
             None.
         """
         from .models.provider import ProviderType
-        from .providers import ProviderFactory
+        from .providers import AWSProvider, ProviderFactory
 
         # Get provider configurations auto-discovered from the environment
         provider_configs = settings.get_provider_configs()
@@ -324,6 +326,8 @@ class ContainerBuilder:
 
                     provider = ProviderFactory.create(config=config, api_key=api_key)
 
+                if isinstance(provider, AWSProvider):
+                    provider.restore_inventory(servers_repo.get_all())
                 manager.register_provider(alias, provider, config)
                 logger.debug(f"Provider '{alias}' ({config.type.value}) initialized")
 

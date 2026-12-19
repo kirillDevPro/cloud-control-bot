@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -52,6 +53,11 @@ class Server(BaseModel):
     provider_alias: str = Field(
         default="",
         description="Provider instance alias (e.g. 'hetzner_prod')",
+    )
+
+    aws_service: Literal["ec2", "lightsail"] | None = Field(
+        default=None,
+        description="AWS service that returned the server, absent on legacy records",
     )
 
     name: str = Field(..., description="User-defined server name")

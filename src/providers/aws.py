@@ -122,6 +122,8 @@ class AWSProvider(BaseProvider, RetryMixin):
         self._target_regions: list[str] | None = regions
         self._all_regions_cache: list[str] | None = None
         self._known_lightsail_regions: set[str] = set()
+        self._saved_regions: set[str] = set()
+        self._services: dict[str, str | None] | None = None
 
         # Semaphore limiting the number of concurrent requests
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
@@ -136,6 +138,40 @@ class AWSProvider(BaseProvider, RetryMixin):
     # =========================================================================
     # HELPER METHODS
     # =========================================================================
+
+    def restore_inventory(self, servers: list[Server]) -> None:
+        """Restore service identity and coverage for this account before the first sync."""
+        self._services = {}
+        for server in servers:
+            if server.provider != ProviderType.AWS or server.effective_alias != self.alias:
+                continue
+            self._saved_regions.add(server.region)
+            service = server.aws_service
+            # Legacy EC2 and Lightsail shared the same key. EC2 IDs always
+            # start with i-, but a Lightsail name can have that prefix too.
+            if service is None and not server.id.partition(":")[2].startswith("i-"):
+                service = "lightsail"
+            if service == "lightsail":
+                self._known_lightsail_regions.add(server.region)
+            self._services[server.id] = service
+
+    def _service_for(self, server_id: str) -> str | None:
+        """Resolve the owning service without probing it with a power command."""
+        if self._services is not None:
+            service = self._services.get(server_id)
+        elif self.enable_ec2 and not self.enable_lightsail:
+            service = "ec2"
+        elif self.enable_lightsail and not self.enable_ec2:
+            service = "lightsail"
+        else:
+            # Standalone providers have no saved inventory. Do not guess the
+            # owner of a potentially ambiguous i-* name before discovery.
+            service = None if server_id.partition(":")[2].startswith("i-") else "lightsail"
+        if service == "ec2" and self.enable_ec2:
+            return service
+        if service == "lightsail" and self.enable_lightsail:
+            return service
+        return None
 
     def _create_session(self) -> boto3.Session:
         """Create a boto3 session with the configured credentials.
@@ -182,6 +218,8 @@ class AWSProvider(BaseProvider, RetryMixin):
             ):
                 raise AWSAPIError("Invalid or incomplete AWS region list")
 
+            if not self._saved_regions.issubset(regions):
+                raise AWSAPIError("AWS region discovery omitted a region with saved servers")
             self._all_regions_cache = regions
             return regions
 
@@ -529,6 +567,7 @@ class AWSProvider(BaseProvider, RetryMixin):
         return Server(
             id=composite_id,
             provider=ProviderType.AWS,
+            aws_service="ec2",
             provider_alias=self._alias,
             name=name,
             ip=ip,
@@ -589,6 +628,7 @@ class AWSProvider(BaseProvider, RetryMixin):
         return Server(
             id=composite_id,
             provider=ProviderType.AWS,
+            aws_service="lightsail",
             provider_alias=self._alias,
             name=name,
             ip=ip,
@@ -644,8 +684,15 @@ class AWSProvider(BaseProvider, RetryMixin):
                 servers.extend(result)
 
             # EC2 IDs and Lightsail names share the same region:id namespace.
-            if len({s.id for s in servers}) != len(servers):
+            services: dict[str, str | None] = {s.id: s.aws_service for s in servers}
+            if len(services) != len(servers):
                 raise AWSAPIError("Duplicate AWS server identity in inventory")
+            if self._services is not None and any(
+                self._services.get(key) not in (None, service)
+                for key, service in services.items()
+            ):
+                raise AWSAPIError("AWS server identity changed service during sync")
+            self._services = services
             return servers
         except AWSAPIError:
             raise
@@ -822,162 +869,68 @@ class AWSProvider(BaseProvider, RetryMixin):
         )
 
     async def get_server(self, server_id: str) -> Server | None:
-        """
-        Fetch information about a specific server.
-
-        Args:
-            server_id: Composite ID in the format "{region}:{instance_id}"
-
-        Returns:
-            Optional[Server]: The server object, or None if it is not found or
-            an API error is logged.
-
-        Raises:
-            None intentionally; AWS API errors are logged and converted to None.
-        """
-        try:
-            # Parse and validate the composite key
-            parsed = self._validate_composite_key(server_id)
-            if not parsed:
-                return None
-
-            region, instance_id = parsed
-
-            # Try EC2
-            if self.enable_ec2:
-                try:
-                    ec2 = await self._get_ec2_client(region)
-
-                    async def fetch_ec2():
-                        """Describe the instance via EC2 and return its data or None."""
-                        response = await asyncio.to_thread(
-                            ec2.describe_instances, InstanceIds=[instance_id]
-                        )
-
-                        reservations = response.get("Reservations", [])
-                        if reservations:
-                            instances = reservations[0].get("Instances", [])
-                            if instances:
-                                return instances[0]
-                        return None
-
-                    instance = await self._retry_with_backoff(fetch_ec2)
-
-                    if instance:
-                        return self._parse_ec2_instance(instance, region)
-
-                except AWSNotFoundError:
-                    # Handle:
-                    # - InvalidInstanceID.Malformed (Lightsail ID != EC2 ID format)
-                    # - InvalidInstanceID.NotFound (EC2 instance does not exist)
-                    # Then try Lightsail
-                    logger.debug(f"Server {server_id} not found in EC2, trying Lightsail")
-                except (AWSAuthenticationError, AWSPermissionError, AWSThrottlingError):
-                    # Critical errors - re-raise
-                    raise
-                except AWSAPIError as e:
-                    # Other API errors: log them and fall through to Lightsail
-                    logger.warning(f"[WARN] EC2 API error for {server_id}: {e}, trying Lightsail")
-                    pass
-
-            # Try Lightsail
-            if self.enable_lightsail:
-                try:
-                    lightsail = await self._get_lightsail_client(region)
-
-                    async def fetch_lightsail():
-                        """Get the instance via Lightsail and return its data or None."""
-                        response = await asyncio.to_thread(
-                            lightsail.get_instance, instanceName=instance_id
-                        )
-                        return response.get("instance")
-
-                    instance = await self._retry_with_backoff(fetch_lightsail)
-
-                    if instance:
-                        return self._parse_lightsail_instance(instance, region)
-
-                except AWSNotFoundError:
-                    logger.debug(f"Server {server_id} not found in Lightsail either")
-
-            logger.warning(f"[WARN] AWS server {server_id} not found")
+        """Read only the service that owns this region:id in the last inventory."""
+        parsed = self._validate_composite_key(server_id)
+        if not parsed:
             return None
-
+        region, instance_id = parsed
+        service = self._service_for(server_id)
+        try:
+            if service == "ec2":
+                ec2 = await self._get_ec2_client(region)
+                response = await self._retry_with_backoff(
+                    lambda: asyncio.to_thread(ec2.describe_instances, InstanceIds=[instance_id])
+                )
+                for reservation in response.get("Reservations", []):
+                    for instance in reservation.get("Instances", []):
+                        if instance.get("InstanceId") == instance_id:
+                            return self._parse_ec2_instance(instance, region)
+            elif service == "lightsail":
+                lightsail = await self._get_lightsail_client(region)
+                response = await self._retry_with_backoff(
+                    lambda: asyncio.to_thread(lightsail.get_instance, instanceName=instance_id)
+                )
+                instance = response.get("instance")
+                if instance and instance.get("name") == instance_id:
+                    return self._parse_lightsail_instance(instance, region)
+        except AWSNotFoundError:
+            logger.debug("AWS server %s no longer exists in %s", server_id, service)
         except Exception as e:
             logger.error(f"[FAIL] Error fetching AWS server {server_id}: {e}", exc_info=True)
-            return None
+        return None
 
     # =========================================================================
     # SERVER MANAGEMENT
     # =========================================================================
 
-    async def _try_ec2_then_lightsail(
+    async def _power_action(
         self,
         server_id: str,
         ec2_operation: Callable[[Any, str], Any],
-        lightsail_operation: Callable[[Any, str], Any],
+        lightsail_operation: Callable[[Any, str], Any] | None,
         operation_name: str,
-        failure_action: str,
     ) -> bool:
-        """
-        Perform a retried server action on EC2 first, then on Lightsail.
-
-        Args:
-            server_id: Composite ID in the format "{region}:{instance_id}"
-            ec2_operation: Synchronous EC2 callback accepting a client and instance ID
-            lightsail_operation: Synchronous Lightsail callback accepting a client and instance ID
-            operation_name: Name of the operation, used for logging
-            failure_action: Present participle used in the outer error log
-
-        Returns:
-            bool: True if the operation succeeded
-        """
-        try:
-            parsed = self._validate_composite_key(server_id)
-            if not parsed:
-                return False
-
-            region, instance_id = parsed
-
-            # Try EC2
-            if self.enable_ec2:
-                try:
-                    ec2 = await self._get_ec2_client(region)
-                    await self._retry_with_backoff(
-                        lambda: asyncio.to_thread(ec2_operation, ec2, instance_id)
-                    )
-                    logger.info(f"[OK] AWS EC2 server {server_id} {operation_name}")
-                    return True
-                except (AWSNotFoundError, AWSAPIError) as e:
-                    # It may be a Lightsail ID
-                    logger.debug(
-                        f"EC2 {operation_name} failed for {server_id}: {e}, trying Lightsail"
-                    )
-
-            # Try Lightsail
-            if self.enable_lightsail:
-                try:
-                    lightsail = await self._get_lightsail_client(region)
-                    await self._retry_with_backoff(
-                        lambda: asyncio.to_thread(
-                            lightsail_operation, lightsail, instance_id
-                        )
-                    )
-                    logger.info(f"[OK] AWS Lightsail server {server_id} {operation_name}")
-                    return True
-                except (AWSNotFoundError, AWSAPIError) as e:
-                    logger.debug(
-                        f"Lightsail {operation_name} also failed for {server_id}: {e}"
-                    )
-
-            logger.error(f"[FAIL] AWS server {server_id} not found")
+        """Retry a power operation only on the service that reported this server."""
+        parsed = self._validate_composite_key(server_id)
+        if not parsed:
             return False
-
+        region, instance_id = parsed
+        service = self._service_for(server_id)
+        try:
+            if service == "ec2":
+                client = await self._get_ec2_client(region)
+                operation = ec2_operation
+            elif service == "lightsail" and lightsail_operation is not None:
+                client = await self._get_lightsail_client(region)
+                operation = lightsail_operation
+            else:
+                logger.warning("Unsupported or unresolved AWS action %s on %s", operation_name, server_id)
+                return False
+            await self._retry_with_backoff(lambda: asyncio.to_thread(operation, client, instance_id))
+            logger.info("[OK] AWS %s %s on %s", service, operation_name, server_id)
+            return True
         except Exception as e:
-            logger.error(
-                f"[FAIL] Error {failure_action} AWS server {server_id}: {e}",
-                exc_info=True,
-            )
+            logger.error(f"[FAIL] AWS {service} {operation_name} on {server_id}: {e}", exc_info=True)
             return False
 
     async def start_server(self, server_id: str) -> bool:
@@ -991,14 +944,13 @@ class AWSProvider(BaseProvider, RetryMixin):
             bool: True on success
         """
 
-        return await self._try_ec2_then_lightsail(
+        return await self._power_action(
             server_id,
             lambda ec2, instance_id: ec2.start_instances(InstanceIds=[instance_id]),
             lambda lightsail, instance_id: lightsail.start_instance(
                 instanceName=instance_id
             ),
-            "started",
-            "starting",
+            "start",
         )
 
     async def stop_server(self, server_id: str) -> bool:
@@ -1012,7 +964,7 @@ class AWSProvider(BaseProvider, RetryMixin):
             bool: True on success
         """
 
-        return await self._try_ec2_then_lightsail(
+        return await self._power_action(
             server_id,
             lambda ec2, instance_id: ec2.stop_instances(
                 InstanceIds=[instance_id], Force=True
@@ -1020,62 +972,17 @@ class AWSProvider(BaseProvider, RetryMixin):
             lambda lightsail, instance_id: lightsail.stop_instance(
                 instanceName=instance_id, force=True
             ),
-            "stopped",
-            "stopping",
+            "stop",
         )
 
     async def shutdown_server(self, server_id: str) -> bool:
-        """
-        Graceful shutdown of a server (EC2 only, Lightsail is unsupported).
-
-        Args:
-            server_id: Composite ID in the format "{region}:{instance_id}"
-
-        Returns:
-            bool: True on success
-        """
-        try:
-            parsed = self._validate_composite_key(server_id)
-            if not parsed:
-                return False
-
-            region, instance_id = parsed
-
-            # Only EC2 supports graceful shutdown
-            if self.enable_ec2:
-                try:
-                    ec2 = await self._get_ec2_client(region)
-
-                    async def shutdown_ec2():
-                        """Stop the EC2 instance gracefully (ACPI, Force=False)."""
-                        await asyncio.to_thread(
-                            ec2.stop_instances, InstanceIds=[instance_id], Force=False
-                        )
-
-                    await self._retry_with_backoff(shutdown_ec2)
-                    logger.info(f"[OK] AWS EC2 server {server_id} shutdown")
-                    return True
-
-                except AWSNotFoundError:
-                    logger.warning(
-                        f"[WARN] EC2 instance {server_id} not found for graceful shutdown "
-                        f"(it may be Lightsail - graceful shutdown is not supported)"
-                    )
-                    return False
-                except AWSAPIError as e:
-                    # Transient/permanent AWS API failure — do NOT confuse with 'unsupported'
-                    logger.error(
-                        f"[FAIL] AWS API error during graceful shutdown {server_id}: {e}",
-                        exc_info=True,
-                    )
-                    return False
-
-            logger.warning(f"[WARN] Graceful shutdown unavailable for {server_id} (EC2 disabled)")
-            return False
-
-        except Exception as e:
-            logger.error(f"[FAIL] Error during shutdown of AWS server {server_id}: {e}", exc_info=True)
-            return False
+        """Request a graceful EC2 shutdown. Lightsail has no equivalent operation."""
+        return await self._power_action(
+            server_id,
+            lambda ec2, instance_id: ec2.stop_instances(InstanceIds=[instance_id], Force=False),
+            None,
+            "shutdown",
+        )
 
     async def reboot_server(self, server_id: str) -> bool:
         """
@@ -1088,42 +995,23 @@ class AWSProvider(BaseProvider, RetryMixin):
             bool: True on success
         """
 
-        return await self._try_ec2_then_lightsail(
+        return await self._power_action(
             server_id,
             lambda ec2, instance_id: ec2.reboot_instances(InstanceIds=[instance_id]),
             lambda lightsail, instance_id: lightsail.reboot_instance(
                 instanceName=instance_id
             ),
-            "rebooted",
-            "rebooting",
+            "reboot",
         )
 
     def supports_graceful_shutdown(self, server_id: str | None = None) -> bool:
-        """
-        AWS supports graceful shutdown only for EC2
-        (stop_instances with Force=False). Lightsail does not support it.
-
-        Because an account may contain both EC2 and Lightsail at the same time,
-        when a server_id is supplied the check is made per-instance: an EC2
-        instance_id always starts with "i-", while Lightsail uses the instance name.
-
-        Args:
-            server_id: Composite ID "{region}:{instance_id}", or None (capability)
-
-        Returns:
-            bool: True if graceful shutdown is supported
-        """
-        if not self.enable_ec2:
-            return False
+        """Offer ACPI shutdown only for a server identified as EC2."""
         if server_id is None:
-            # Provider-level capability: yes, EC2 instances are supported
-            return True
-        parsed = self._validate_composite_key(server_id)
-        if not parsed:
-            return False
-        _region, instance_id = parsed
-        # Only EC2 (i-...) supports graceful shutdown, not Lightsail
-        return instance_id.startswith("i-")
+            return self.enable_ec2
+        return (
+            self._validate_composite_key(server_id) is not None
+            and self._service_for(server_id) == "ec2"
+        )
 
     # =========================================================================
     # BALANCE AND BILLING
