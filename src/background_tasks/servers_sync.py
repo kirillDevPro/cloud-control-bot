@@ -378,22 +378,6 @@ async def _authorize_removals(
     return authorized
 
 
-def _update_tombstones(
-    stats_repo: SqliteStatisticsRepository, added: list[str], removed: list[str],
-) -> None:
-    """Apply the full persisted fleet delta before starting worker reconciliation."""
-    if added:
-        try:
-            stats_repo.unmark_servers_deleted(added)
-        except Exception:
-            logger.exception("Failed to restore statistics of returning servers")
-    for key in removed:
-        try:
-            stats_repo.mark_server_deleted(key)
-        except Exception:
-            logger.exception("Failed to tombstone statistics for %s", key)
-
-
 async def servers_sync_task(
     bot: Bot,
     provider_manager: Any,  # ProviderManager
@@ -483,6 +467,9 @@ async def servers_sync_task(
     # alert dedupe is armed only after a DELIVERED send, so a failed alert is retried next
     # cycle — the same delivery-confirmed rule the ping and balance alerts follow.
     guard_state: dict[str, _AliasGuardState] = {}
+    # Only failed deltas survive across cycles. A later change of the same
+    # identity replaces the old intent before the next write.
+    pending_tombstones: dict[str, bool] = {}
     empty_confirm_cycles = _empty_confirm_cycles(sync_interval)
 
     try:
@@ -723,17 +710,22 @@ async def servers_sync_task(
 
                 # The JSON write has committed. This removal delta will no
                 # longer be available next cycle, even after a supervisor restart.
-                if added_servers or removed_servers:
+                pending_tombstones.update((s.composite_key, False) for s in removed_servers)
+                pending_tombstones.update((s.composite_key, True) for s in added_servers)
+                if pending_tombstones:
                     update = asyncio.create_task(asyncio.to_thread(
-                        _update_tombstones, stats_repo,
-                        [s.composite_key for s in added_servers],
-                        [s.composite_key for s in removed_servers],
+                        stats_repo.sync_server_tombstones,
+                        [key for key, present in pending_tombstones.items() if present],
+                        [key for key, present in pending_tombstones.items() if not present],
                     ))
                     try:
-                        await asyncio.shield(update)
+                        if await asyncio.shield(update):
+                            pending_tombstones.clear()
                     except asyncio.CancelledError:
                         await update
                         raise
+                    except Exception:
+                        logger.exception("Statistics update deferred until the next sync")
 
                 # Keep registry mutations on the event loop, but yield between
                 # processes so a large sync cannot monopolize polling and IPC.

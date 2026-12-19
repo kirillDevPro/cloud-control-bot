@@ -1062,66 +1062,48 @@ class SqliteStatisticsRepository:
         )
 
     def mark_server_deleted(self, server_key: str) -> bool:
-        """
-        Tombstone a removed server instead of erasing its history immediately.
-
-        The history is purged only once the grace window elapses (purge_expired_deleted),
-        so a server that disappears because a provider API hiccuped — and reappears on a
-        later sync cycle — keeps every hour of statistics.
-
-        Args:
-            server_key: Composite key of the form "provider_alias:server_id".
-
-        Returns:
-            bool: True if the tombstone was written, False on a malformed key or error.
-        """
-        parts = self._split_composite_key(server_key)
-        if parts is None:
+        """Tombstone one server without deleting its history during the grace period."""
+        if self._split_composite_key(server_key) is None:
             return False
-        provider_alias, server_id = parts
+        return self.sync_server_tombstones((), (server_key,))
 
-        try:
-            with self._locked_connection() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO deleted_servers (server_id, provider_alias, deleted_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(server_id, provider_alias)
-                        DO UPDATE SET deleted_at = excluded.deleted_at
-                    """,
-                    (server_id, provider_alias, int(datetime.now().timestamp())),
-                )
+    def sync_server_tombstones(
+        self, added: Iterable[str], removed: Iterable[str]
+    ) -> bool:
+        """Restore returning servers and mark all removals in a single transaction."""
+        def rows(keys: Iterable[str]) -> list[tuple[str, str]]:
+            result = []
+            for key in keys:
+                if parts := self._split_composite_key(key):
+                    alias, server_id = parts
+                    result.append((server_id, alias))
+            return result
+
+        revived, retired = rows(added), rows(removed)
+        if not revived and not retired:
             return True
-        except sqlite3.Error as e:
-            logger.error(f"Failed to tombstone {server_key}: {e}", exc_info=True)
-            return False
-
-    def unmark_servers_deleted(self, server_keys: Iterable[str]) -> int:
-        """
-        Drop the tombstones of servers that exist again, keeping their history.
-
-        Args:
-            server_keys: Composite keys of the form "provider_alias:server_id".
-
-        Returns:
-            int: Number of tombstones removed.
-        """
-        pairs = [
-            parts for key in server_keys if (parts := self._split_composite_key(key)) is not None
-        ]
-        if not pairs:
-            return 0
-
+        now = int(datetime.now().timestamp())
         try:
             with self._locked_connection() as conn:
-                cursor = conn.executemany(
-                    "DELETE FROM deleted_servers WHERE server_id = ? AND provider_alias = ?",
-                    [(server_id, provider_alias) for provider_alias, server_id in pairs],
-                )
-                return max(0, cursor.rowcount)
-        except sqlite3.Error as e:
-            logger.error(f"Failed to clear statistics tombstones: {e}", exc_info=True)
-            return 0
+                if revived:
+                    conn.executemany(
+                        "DELETE FROM deleted_servers WHERE server_id = ? AND provider_alias = ?",
+                        revived,
+                    )
+                if retired:
+                    conn.executemany(
+                        """
+                        INSERT INTO deleted_servers (server_id, provider_alias, deleted_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(server_id, provider_alias)
+                            DO UPDATE SET deleted_at = excluded.deleted_at
+                        """,
+                        [(server_id, alias, now) for server_id, alias in retired],
+                    )
+            return True
+        except sqlite3.Error:
+            logger.exception("Could not reconcile server tombstones")
+            return False
 
     def purge_expired_deleted(self, present_keys: Iterable[str] = ()) -> int:
         """
