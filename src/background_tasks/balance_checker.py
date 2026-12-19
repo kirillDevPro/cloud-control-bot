@@ -118,8 +118,7 @@ async def balance_checker(
     provider_manager: "ProviderManager",  # type: ignore  # noqa: F821
     admin_ids: list[int],
     check_interval: int,
-    threshold_getter: Callable[[], float],
-    alerts_enabled_getter: Callable[[], bool] = lambda: True,
+    alert_settings_getter: Callable[[], tuple[bool, float] | None],
     heartbeat: Callable[[], None] = lambda: None,
 ) -> None:
     """
@@ -131,7 +130,7 @@ async def balance_checker(
     3. Sends a low-balance alert when enabled and the balance is below the threshold
        (only for providers where should_check_balance_threshold() == True)
 
-    The threshold and on/off switch are read through getters on every cycle, so a
+    The threshold and on/off switch are read as a single snapshot on every cycle, so a
     change the admin makes from the Settings menu takes effect without a restart.
 
     Alerts are anti-flapped: while a balance stays below the threshold the alert is
@@ -150,11 +149,8 @@ async def balance_checker(
         provider_manager: Manager of all cloud providers
         admin_ids: List of administrator IDs to notify
         check_interval: Check interval in seconds
-        threshold_getter: Returns the current notification threshold in USD (applied
-            only to prepaid providers); read once per cycle so in-bot changes apply live.
-        alerts_enabled_getter: Returns whether low-balance alerts are enabled; when it
-            returns False the threshold check and notification are skipped (history is
-            still saved). Defaults to always-enabled for standalone use/tests.
+        alert_settings_getter: Returns (enabled, threshold in USD) once per cycle.
+            None suspends alerts while preferences are unreadable. History still runs.
         heartbeat: Called once per loop iteration so the supervisor can detect a stall.
             Defaults to a no-op for standalone use/tests.
 
@@ -176,8 +172,7 @@ async def balance_checker(
                 # mid-cycle change applies uniformly across this pass. The OFF -> ON
                 # re-arm is event-driven (reset_low_balance_cooldown(), called by the
                 # Settings handlers on enable), so it is not sampled here.
-                alerts_enabled = alerts_enabled_getter()
-                threshold = threshold_getter()
+                alert_settings = await asyncio.to_thread(alert_settings_getter)
 
                 # Snapshot the provider set once so the check loop and the cooldown-prune
                 # below operate on the same view (no second get_all_providers() call).
@@ -211,7 +206,8 @@ async def balance_checker(
                         # comparison and the recovery re-arm run regardless of the on/off
                         # switch — only the notification itself is gated by it, so the
                         # cooldown state never goes stale while alerts are off.
-                        if provider.should_check_balance_threshold():
+                        if alert_settings is not None and provider.should_check_balance_threshold():
+                            alerts_enabled, threshold = alert_settings
                             # display_value returns effective_balance for prepaid
                             current_value = balance_record.display_value
                             if current_value < threshold:

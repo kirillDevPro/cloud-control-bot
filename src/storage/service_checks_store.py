@@ -210,7 +210,7 @@ def get_all_checks() -> dict[str, list[CheckDefinition]]:
         return _snapshot_checks()
 
 
-def add_check(composite_key: str, definition: CheckDefinition) -> bool:
+def add_check(composite_key: str, definition: CheckDefinition) -> bool | None:
     """Append a new check for a server and persist.
 
     If the last read failed transiently, the operation is refused before changing memory or
@@ -222,21 +222,20 @@ def add_check(composite_key: str, definition: CheckDefinition) -> bool:
         definition: The check to add.
 
     Returns:
-        bool: True if durably persisted; False if the load guard refused the operation or
-            persistence failed after the in-memory cache was updated.
+        True if persisted, False if applied in memory only, None if refused.
     """
     with _write_lock:
         with _lock:
             _ensure_loaded()
             if _load_failed:
                 logger.error("Not persisting check add for %s: store file unreadable", composite_key)
-                return False
+                return None
             _checks.setdefault(composite_key, []).append(definition)
             snapshot = _snapshot_checks()
         return _persist(snapshot)
 
 
-def update_check(composite_key: str, check_id: str, **fields: Any) -> bool:
+def update_check(composite_key: str, check_id: str, **fields: Any) -> bool | None:
     """Update fields of an existing check and persist.
 
     Args:
@@ -245,31 +244,28 @@ def update_check(composite_key: str, check_id: str, **fields: Any) -> bool:
         **fields: Field values to overwrite on the check (validated by the model).
 
     Returns:
-        bool: True if the check was found, updated, and durably persisted; False if the
-            load guard refused the operation, the check was not found, or the disk write
-            failed. Memory is unchanged on guard/not-found failures and retains the update
-            when only the disk write fails.
+        True if persisted, False if applied in memory only, None if refused.
     """
     with _write_lock:
         with _lock:
             _ensure_loaded()
             if _load_failed:
                 logger.error("Not persisting check update for %s: store file unreadable", composite_key)
-                return False
+                return None
             checks = _checks.get(composite_key)
             if not checks:
-                return False
+                return None
             for i, check in enumerate(checks):
                 if check.check_id == check_id:
                     checks[i] = check.model_copy(update=fields)
                     break
             else:
-                return False
+                return None
             snapshot = _snapshot_checks()
         return _persist(snapshot)
 
 
-def delete_check(composite_key: str, check_id: str) -> bool:
+def delete_check(composite_key: str, check_id: str) -> bool | None:
     """Delete a single check and persist.
 
     Args:
@@ -277,23 +273,20 @@ def delete_check(composite_key: str, check_id: str) -> bool:
         check_id: The check to delete.
 
     Returns:
-        bool: True if the check was found, removed, and durably persisted; False if the
-            load guard refused the operation, the check was not found, or the disk write
-            failed. Memory is unchanged on guard/not-found failures and retains the deletion
-            when only the disk write fails.
+        True if persisted, False if applied in memory only, None if refused.
     """
     with _write_lock:
         with _lock:
             _ensure_loaded()
             if _load_failed:
                 logger.error("Not persisting check delete for %s: store file unreadable", composite_key)
-                return False
+                return None
             checks = _checks.get(composite_key)
             if not checks:
-                return False
+                return None
             remaining = [c for c in checks if c.check_id != check_id]
             if len(remaining) == len(checks):
-                return False
+                return None
             if remaining:
                 _checks[composite_key] = remaining
             else:

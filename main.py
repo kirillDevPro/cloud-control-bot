@@ -39,7 +39,7 @@ from src.config import get_settings
 from src.container import ApplicationContainer, ContainerBuilder
 from src.models import Server
 from src.providers.manager import gather_server_lists
-from src.storage.runtime_settings import are_balance_alerts_enabled, get_balance_threshold
+from src.storage.runtime_settings import get_balance_alert_settings
 from src.storage.service_checks_store import get_all_checks
 from src.utils.log_cleaner import log_cleanup_task
 from src.utils.logger import configure_third_party_loggers, setup_main_logger
@@ -218,8 +218,7 @@ async def start_background_tasks(
                 provider_manager=app.provider_manager,
                 admin_ids=app.admin_ids,
                 check_interval=app.settings.BALANCE_CHECK_INTERVAL,
-                threshold_getter=get_balance_threshold,
-                alerts_enabled_getter=are_balance_alerts_enabled,
+                alert_settings_getter=get_balance_alert_settings,
                 heartbeat=heartbeats.bound_beat("balance_checker"),
             ),
         )

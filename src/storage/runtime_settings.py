@@ -192,6 +192,18 @@ def _ensure_loaded() -> None:
         _settings = _read_file()
 
 
+def get_balance_alert_settings() -> tuple[bool, float] | None:
+    """Get one consistent (enabled, threshold) pair, or None while unreadable."""
+    with _lock:
+        _ensure_loaded()
+        if _load_failed:
+            return None
+        return (
+            bool(_settings.get(_KEY_ALERTS_ENABLED, True)),
+            float(_settings.get(_KEY_THRESHOLD, _default_threshold)),
+        )
+
+
 def get_balance_threshold() -> float:
     """Return the current low-balance alert threshold in USD.
 
@@ -207,14 +219,14 @@ def are_balance_alerts_enabled() -> bool:
     """Return whether low-balance alerts are currently enabled.
 
     Returns:
-        bool: True unless the admin has switched alerts off in-bot (default True).
+        bool: True when readable and enabled (default True).
     """
     with _lock:
         _ensure_loaded()
-        return bool(_settings.get(_KEY_ALERTS_ENABLED, True))
+        return not _load_failed and bool(_settings.get(_KEY_ALERTS_ENABLED, True))
 
 
-def set_balance_threshold(value: float) -> bool:
+def set_balance_threshold(value: float) -> bool | None:
     """Persist a new low-balance threshold and enable alerts.
 
     Choosing a threshold implies wanting the alerts, so this also turns alerts ON
@@ -229,22 +241,21 @@ def set_balance_threshold(value: float) -> bool:
             the minimum threshold floor is applied.
 
     Returns:
-        bool: True if persisted. An unreadable store blocks the update. A failed
-            write after a successful load leaves the change in memory only.
+        True if persisted, False if applied in memory only, None if refused.
     """
     sanitized = _sanitize_threshold(value, _default_threshold)
     with _write_lock:
         with _lock:
             _ensure_loaded()
             if _load_failed:
-                return False
+                return None
             _settings[_KEY_THRESHOLD] = sanitized
             _settings[_KEY_ALERTS_ENABLED] = True
             snapshot = dict(_settings)
         return save_settings_object(_FILE_PATH, snapshot)
 
 
-def set_balance_alerts_enabled(enabled: bool) -> bool:
+def set_balance_alerts_enabled(enabled: bool) -> bool | None:
     """Persist the low-balance alert on/off switch.
 
     After a successful load the cache is updated (so the change takes effect immediately for
@@ -258,14 +269,13 @@ def set_balance_alerts_enabled(enabled: bool) -> bool:
         enabled: True to send low-balance alerts, False to silence them.
 
     Returns:
-        bool: True if persisted. An unreadable store blocks the update. A failed
-            write after a successful load leaves the change in memory only.
+        True if persisted, False if applied in memory only, None if refused.
     """
     with _write_lock:
         with _lock:
             _ensure_loaded()
             if _load_failed:
-                return False
+                return None
             _settings[_KEY_ALERTS_ENABLED] = bool(enabled)
             # Complete the snapshot so the file carries the threshold too (see docstring).
             _settings.setdefault(_KEY_THRESHOLD, _default_threshold)

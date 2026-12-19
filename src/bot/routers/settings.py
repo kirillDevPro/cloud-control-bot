@@ -43,7 +43,7 @@ from ..utils import (
 )
 from ..utils.rich import blocks, stack
 from ...storage.runtime_settings import (
-    are_balance_alerts_enabled,
+    get_balance_alert_settings,
     get_balance_threshold,
     set_balance_alerts_enabled,
     set_balance_threshold,
@@ -169,6 +169,9 @@ async def on_custom_threshold_input(message: Message, state: FSMContext) -> None
         return
 
     persisted = await asyncio.to_thread(set_balance_threshold, value)
+    if persisted is None:
+        await show_screen(message, _("common.change_rejected"), get_balance_threshold_cancel_keyboard())
+        return
     # Setting a threshold (re-)enables alerts; re-arm the cooldown so a still-low
     # balance is warned about promptly instead of waiting out a leftover cooldown.
     reset_low_balance_cooldown()
@@ -271,8 +274,9 @@ async def callback_set_language(callback: CallbackQuery) -> None:
     # activate for the rest of this update so every _() below (toast, settings
     # message, keyboards) renders in the newly chosen language.
     persisted = await asyncio.to_thread(set_user_language, callback.from_user.id, new_language)
-    # Apply for this running process regardless, so the rest of this update (and the
-    # session) renders in the chosen language.
+    if persisted is None:
+        await callback.answer(_("common.change_rejected"), show_alert=True)
+        return
     set_current_language(new_language)
 
     if persisted:
@@ -311,12 +315,15 @@ async def callback_open_balance(callback: CallbackQuery, state: FSMContext) -> N
         None.
     """
     await state.clear()
-    enabled = are_balance_alerts_enabled()
-    threshold = get_balance_threshold()
+    settings = await asyncio.to_thread(get_balance_alert_settings)
+    if settings is None:
+        await callback.answer(_("common.settings_unavailable"), show_alert=True)
+        return
+    enabled, threshold = settings
+    await callback.answer()
     await safe_edit_message(
         callback, _balance_alerts_text(enabled, threshold), get_balance_alerts_keyboard(enabled)
     )
-    await callback.answer()
 
 
 @settings_router.callback_query(F.data.in_({"bal_alerts_on", "bal_alerts_off"}))
@@ -332,19 +339,22 @@ async def callback_toggle_balance_alerts(callback: CallbackQuery) -> None:
     """
     enable = callback.data == "bal_alerts_on"
     persisted = await asyncio.to_thread(set_balance_alerts_enabled, enable)
+    if persisted is None:
+        await callback.answer(_("common.change_rejected"), show_alert=True)
+        return
     if enable:
         # Re-arm the cooldown so re-enabling warns promptly about a still-low balance.
         reset_low_balance_cooldown()
     threshold = get_balance_threshold()
-    await safe_edit_message(
-        callback, _balance_alerts_text(enable, threshold), get_balance_alerts_keyboard(enable)
-    )
     if persisted:
         await callback.answer(
             _("settings.balance_enabled_toast") if enable else _("settings.balance_disabled_toast")
         )
     else:
         await callback.answer(_("settings.balance_not_saved_toast"), show_alert=True)
+    await safe_edit_message(
+        callback, _balance_alerts_text(enable, threshold), get_balance_alerts_keyboard(enable)
+    )
 
 
 @settings_router.callback_query(F.data.startswith("bal_thr_set_"))
@@ -361,6 +371,8 @@ async def callback_set_threshold_preset(callback: CallbackQuery) -> None:
     raw = callback.data.removeprefix("bal_thr_set_")
     try:
         value = float(raw)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError
     except ValueError:
         await callback.answer(_("common.unknown_operation"))
         logger.warning("Invalid threshold preset in callback_data: %r", callback.data)
@@ -368,17 +380,20 @@ async def callback_set_threshold_preset(callback: CallbackQuery) -> None:
 
     # set_balance_threshold auto-enables alerts, so the re-rendered section is "on".
     persisted = await asyncio.to_thread(set_balance_threshold, value)
+    if persisted is None:
+        await callback.answer(_("common.change_rejected"), show_alert=True)
+        return
     # Changing the threshold (re-)enables alerts; re-arm the cooldown for a prompt warning.
     reset_low_balance_cooldown()
     # Render/announce the value actually stored (the store may floor it).
     stored = get_balance_threshold()
-    await safe_edit_message(
-        callback, _balance_alerts_text(True, stored), get_balance_alerts_keyboard(True)
-    )
     if persisted:
         await callback.answer(_("settings.balance_threshold_set_toast", value=stored))
     else:
         await callback.answer(_("settings.balance_not_saved_toast"), show_alert=True)
+    await safe_edit_message(
+        callback, _balance_alerts_text(True, stored), get_balance_alerts_keyboard(True)
+    )
 
 
 @settings_router.callback_query(F.data == "bal_thr_custom")

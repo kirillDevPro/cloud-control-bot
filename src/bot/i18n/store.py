@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from pathlib import Path
 
 from ...storage.json_files import read_settings_object, save_settings_object
@@ -50,6 +51,8 @@ _FILE_PATH: Path = Path(__file__).resolve().parents[3] / "data" / "user_preferen
 _loaded: bool = False
 # A read error or a failed backup leaves a file that must not be overwritten.
 _load_failed: bool = False
+_retry_after = 0.0
+_READ_RETRY_SECONDS = 5.0
 
 
 def _read_file() -> dict[str, str]:
@@ -60,9 +63,10 @@ def _read_file() -> dict[str, str]:
             code. Returns an empty mapping when the file is missing, empty, or
             malformed. Malformed files are backed up before any new writes.
     """
-    global _load_failed
+    global _load_failed, _retry_after
     raw = read_settings_object(_FILE_PATH)
     _load_failed = raw is None
+    _retry_after = time.monotonic() + _READ_RETRY_SECONDS if _load_failed else 0.0
     if raw is None:
         return {}
 
@@ -95,7 +99,7 @@ def init_language_store(data_dir: Path | None = None) -> None:
     logger.info("Language store initialized at %s (%d stored)", _FILE_PATH, len(_languages))
 
 
-def _ensure_loaded() -> None:
+def _ensure_loaded(*, writing: bool = False) -> None:
     """Lazily load the file on first access if init was never called.
 
     Keeps the module usable in tests that call the accessors without running
@@ -115,7 +119,7 @@ def _ensure_loaded() -> None:
         )
         _languages = _read_file()
         _loaded = True
-    elif _load_failed:
+    elif _load_failed and (writing or time.monotonic() >= _retry_after):
         _languages = _read_file()
 
 
@@ -134,7 +138,7 @@ def get_user_language(user_id: int) -> str:
         return _languages.get(str(user_id), DEFAULT_LANGUAGE)
 
 
-def set_user_language(user_id: int, language: str) -> bool:
+def set_user_language(user_id: int, language: str) -> bool | None:
     """Persist a user's language choice.
 
     After a successful load the cache is updated (so the change takes effect immediately
@@ -148,8 +152,7 @@ def set_user_language(user_id: int, language: str) -> bool:
             value is stored as the default.
 
     Returns:
-        bool: True if persisted. An unreadable store blocks the update. A failed
-            write after a successful load leaves the change in memory only.
+        True if persisted, False if applied in memory only, None if refused.
     """
     normalized = normalize_language(language)
     # _write_lock serializes concurrent writers so their os.replace calls land in
@@ -159,9 +162,9 @@ def set_user_language(user_id: int, language: str) -> bool:
     # asyncio.to_thread so the write never runs on the event loop.
     with _write_lock:
         with _lock:
-            _ensure_loaded()
+            _ensure_loaded(writing=True)
             if _load_failed:
-                return False
+                return None
             _languages[str(user_id)] = normalized
             snapshot = dict(_languages)
         return save_settings_object(_FILE_PATH, snapshot)

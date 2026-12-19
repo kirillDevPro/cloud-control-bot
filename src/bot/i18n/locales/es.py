@@ -31,6 +31,8 @@ MESSAGES: dict[str, str] = {
     'common.back': '◀️ Atrás',
     'common.refresh': '🔄 Actualizar',
     'common.refreshed': '✅ Actualizado',
+    'common.change_rejected': 'No se pudo aplicar el cambio. Inténtalo de nuevo.',
+    'common.settings_unavailable': 'Los ajustes no están disponibles. Inténtalo de nuevo.',
     'common.invalid_data_format': '❌ Formato de datos no válido',
     'common.server_not_found': '❌ Servidor no encontrado',
     'common.page_change_error': '❌ No se pudo cambiar de página',

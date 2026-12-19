@@ -403,6 +403,9 @@ async def callback_check_toggle(callback: CallbackQuery, servers_repo: ServersRe
     persisted = await asyncio.to_thread(
         update_check, server_key, check_id, enabled=not check.enabled
     )
+    if persisted is None:
+        await callback.answer(_("common.change_rejected"), show_alert=True)
+        return
     # A re-enabled check should run and be re-evaluated promptly.
     mark_check_dirty(server_key, check_id)
     await _render_detail(
@@ -438,9 +441,10 @@ async def callback_check_delete_confirmed(
         await callback.answer(_("common.server_not_found"))
         return
     persisted = await asyncio.to_thread(delete_check, server_key, check_id)
-    if persisted:
-        # Never erase history if the config change was not durable.
-        forget_check(server_key, check_id)
+    if persisted is None:
+        await callback.answer(_("common.change_rejected"), show_alert=True)
+        return
+    forget_check(server_key, check_id)
     try:
         # Acknowledge the configuration change before waiting on a busy DB.
         await callback.answer(_("checks.deleted") if persisted else _("checks.not_saved"))
@@ -499,7 +503,7 @@ async def _menu_tap(message: Message, state: FSMContext) -> bool:
 
 
 async def _finish(message: Message, state: FSMContext, server_key: str, check: CheckDefinition,
-                  persisted: bool) -> None:
+                  persisted: bool | None) -> None:
     """Finish an add attempt: mark the check dirty and show the updated list.
 
     Args:
@@ -512,10 +516,14 @@ async def _finish(message: Message, state: FSMContext, server_key: str, check: C
     Returns:
         None.
     """
-    mark_check_dirty(server_key, check.check_id)
+    if persisted is not None:
+        mark_check_dirty(server_key, check.check_id)
     await state.clear()
     checks = get_checks(server_key)
-    added = _("checks.added") if persisted else _("checks.not_saved_notice")
+    if persisted is None:
+        added = _("common.change_rejected")
+    else:
+        added = _("checks.added") if persisted else _("checks.not_saved_notice")
     body = blocks(added, _("checks.list.prompt") if checks else _("checks.list.empty"))
     await show_screen(message, body, get_checks_list_keyboard(server_key, checks))
 
