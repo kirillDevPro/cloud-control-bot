@@ -1,18 +1,17 @@
 """Repository for balance history."""
 
 import logging
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from ..exceptions import FileStorageError
 from .base import BaseRepository
-
-if TYPE_CHECKING:
-    from typing import Self
+from .json_files import backup_corrupt_file
 
 logger = logging.getLogger(__name__)
 
@@ -69,12 +68,20 @@ class BaseBalanceRecord(BaseModel, ABC):
     All subclasses must implement the abstract properties.
     """
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     timestamp: datetime = Field(default_factory=datetime.now, description="Balance check timestamp")
     provider_type: str = Field(..., description="Provider type (vultr, hetzner, aws, etc.)")
     provider_alias: str = Field(
         default="",
         description="Provider instance alias (e.g. 'hetzner_prod')",
     )
+
+    @field_validator("timestamp")
+    @classmethod
+    def _local_timestamp(cls, value: datetime) -> datetime:
+        """Match local wall-clock timestamps used by retention and forecasting."""
+        return value.astimezone().replace(tzinfo=None) if value.tzinfo else value
 
     @property
     @abstractmethod
@@ -179,18 +186,6 @@ class PrepaidBalanceRecord(BaseBalanceRecord):
         """Format the balance for a short display."""
         return f"${self.effective_balance:.2f}"
 
-    @model_validator(mode="after")
-    def validate_semantic(self) -> "Self":
-        """Validate the semantic correctness of the record."""
-        # pending_charges cannot exceed twice the balance
-        # (guard against data-entry errors)
-        if self.balance > 0 and self.pending_charges > self.balance * 2:
-            raise ValueError(
-                f"pending_charges ({self.pending_charges}) too high "
-                f"relative to balance ({self.balance})"
-            )
-        return self
-
 
 class PostpaidBalanceRecord(BaseBalanceRecord):
     """
@@ -250,6 +245,7 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
             file_path: Path to balance_history.json
         """
         super().__init__(file_path)
+        self._history_lock = threading.Lock()
 
     def _get_empty_data(self) -> list:
         """Return an empty list for initialization."""
@@ -273,35 +269,46 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
         # Otherwise - prepaid
         return PrepaidBalanceRecord(**data)
 
-    def add_record(self, record: BalanceRecord) -> None:
-        """
-        Add a new balance record.
-
-        Args:
-            record: Balance record (PrepaidBalanceRecord or PostpaidBalanceRecord)
-        """
+    def _read_history(self) -> tuple[list[BalanceRecord], bool]:
+        """Salvage valid rows and flag an input requiring backup before rewrite."""
         data = self._read_json()
-        data.append(record.model_dump())
+        damaged = not isinstance(data, list)
+        if isinstance(data, dict):
+            # Also accept a legacy mapping of IDs to records or a single record.
+            data = [data] if "provider_type" in data else list(data.values())
+        records: list[BalanceRecord] = []
+        for row in data:
+            if isinstance(row, dict):
+                try:
+                    records.append(self._deserialize_record(row))
+                    continue
+                except (ValueError, TypeError, OSError, OverflowError):
+                    pass
+            damaged = True
+        if damaged:
+            logger.warning("Recovered %d balance records from %s", len(records), self.file_path)
+        return records, damaged
 
-        # Cap the number of records
-        if len(data) > self.MAX_HISTORY_RECORDS:
-            data = data[-self.MAX_HISTORY_RECORDS :]
+    def _replace_history(self, records: list[BalanceRecord], damaged: bool) -> None:
+        if damaged:
+            try:
+                backup_corrupt_file(self.file_path, keep_source=True)
+            except OSError as exc:
+                raise FileStorageError(f"Cannot preserve balance history: {exc}") from exc
+        self._write_json([r.model_dump() for r in records])
 
-        self._write_json(data)
+    def add_record(self, record: BalanceRecord) -> None:
+        """Append one reading without retaining invalid or non-finite historical rows."""
+        with self._history_lock:
+            records, damaged = self._read_history()
+            records.append(record)
+            self._replace_history(records[-self.MAX_HISTORY_RECORDS:], damaged)
 
     def get_all_records(self) -> list[BalanceRecord]:
-        """
-        Get all balance history records.
-
-        Returns:
-            list[BalanceRecord]: List of records (oldest to newest)
-        """
-        data = self._read_json()
-        records = [self._deserialize_record(item) for item in data]
-
-        # Sort by time
+        """Load a single consistent history, oldest first."""
+        with self._history_lock:
+            records, _ = self._read_history()
         records.sort(key=lambda r: r.timestamp)
-
         return records
 
     def get_latest_record(
@@ -372,31 +379,6 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
             records = [r for r in records if r.provider_type == provider]
 
         return records
-
-    def get_last_deposit_date(
-        self,
-        provider: str | None = None,
-        provider_alias: str | None = None,
-    ) -> datetime | None:
-        """
-        Get the date of the last deposit.
-
-        Args:
-            provider: Filter by provider type (legacy)
-            provider_alias: Filter by provider alias (new)
-
-        Returns:
-            datetime | None: Date of the last deposit or None
-        """
-        latest = self.get_latest_record(
-            provider=provider,
-            provider_alias=provider_alias,
-        )
-
-        if not latest or not isinstance(latest, PrepaidBalanceRecord):
-            return None
-
-        return latest.last_payment_date
 
     # Epsilon for float comparisons (prevents division by ~0)
     _FLOAT_EPSILON = 1e-10
@@ -497,39 +479,18 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
         now = datetime.now()
         max_period_start = now - timedelta(days=30)
 
-        # Get the date of the last deposit
-        deposit_date = self.get_last_deposit_date(
-            provider=provider,
-            provider_alias=provider_alias,
-        )
-
-        if deposit_date:
-            # Normalize timezone
-            deposit_date_naive = (
-                deposit_date.replace(tzinfo=None) if deposit_date.tzinfo else deposit_date
-            )
-            start_date = max(deposit_date_naive, max_period_start)
-        else:
-            start_date = max_period_start
-
-        # Get prepaid records within the period
-        all_records = self.get_all_records()
-
-        def matches_filter(r: BalanceRecord) -> bool:
-            """Check whether the record matches the filter."""
-            if provider_alias:
-                return r.provider_alias == provider_alias
-            if provider:
-                return r.provider_type == provider
-            return True
-
+        # Derive the deposit and sample set from the same history snapshot.
         records = [
-            r
-            for r in all_records
+            r for r in self.get_all_records()
             if isinstance(r, PrepaidBalanceRecord)
-            and r.timestamp >= start_date
-            and matches_filter(r)
+            and (r.provider_alias == provider_alias if provider_alias
+                 else not provider or r.provider_type == provider)
         ]
+        deposit_date = records[-1].last_payment_date if records else None
+        if deposit_date and deposit_date.tzinfo:
+            deposit_date = deposit_date.astimezone().replace(tzinfo=None)
+        start_date = max(deposit_date, max_period_start) if deposit_date else max_period_start
+        records = [r for r in records if r.timestamp >= start_date]
 
         # Check the minimum requirements
         if len(records) < 2:
@@ -665,16 +626,10 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
             int: Number of records deleted
         """
         cutoff_time = datetime.now() - timedelta(days=days)
-        all_records = self.get_all_records()
-
-        initial_count = len(all_records)
-
-        # Keep only the recent records
-        recent_records = [r for r in all_records if r.timestamp >= cutoff_time]
-
-        if len(recent_records) < initial_count:
-            data = [r.model_dump() for r in recent_records]
-            self._write_json(data)
-            return initial_count - len(recent_records)
-
-        return 0
+        with self._history_lock:
+            records, damaged = self._read_history()
+            recent = [r for r in records if r.timestamp >= cutoff_time]
+            removed = len(records) - len(recent)
+            if removed or damaged:
+                self._replace_history(recent, damaged)
+            return removed

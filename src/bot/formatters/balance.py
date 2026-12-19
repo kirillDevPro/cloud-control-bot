@@ -43,10 +43,12 @@ def collect_provider_balances(
     provider_balances = {}
     providers = provider_manager.get_all_providers()
 
-    # providers returns dict[str, tuple[BaseProvider, ProviderConfig]]
+    if not providers:
+        return {}
+    # Records arrive oldest first. Read the file once for the entire dashboard.
+    latest_by_alias = {r.provider_alias: r for r in balance_repo.get_all_records()}
     for alias, (provider, config) in providers.items():
-        # Look up the latest balance by provider alias.
-        latest_record = balance_repo.get_latest_record(provider_alias=alias)
+        latest_record = latest_by_alias.get(alias)
 
         # Determine charges depending on the record type
         pending_charges: float | None = None

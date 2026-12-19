@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -12,11 +13,15 @@ from uuid import uuid4
 logger = logging.getLogger(__name__)
 
 
-def backup_corrupt_file(path: Path) -> Path:
+def backup_corrupt_file(path: Path, *, keep_source: bool = False) -> Path:
     """Preserve each corrupt version independently, even within the same second."""
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup = path.with_suffix(f".{stamp}_{uuid4().hex}.backup")
-    path.rename(backup)
+    if keep_source:
+        # A partial recovery must leave the input in place if replacement fails.
+        shutil.copyfile(path, backup)
+    else:
+        path.rename(backup)
     logger.warning("Preserved corrupt file at %s", backup)
     return backup
 

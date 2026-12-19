@@ -1,5 +1,6 @@
 """Monitoring router for dashboard, server list, details, and statistics views."""
 
+import asyncio
 import logging
 from multiprocessing.managers import DictProxy
 
@@ -72,8 +73,8 @@ async def cmd_monitoring(
     snapshot = apply_shared_status(servers, shared_state)
 
     # Format the dashboard
-    text = format_monitoring_dashboard(
-        servers, snapshot, stats_repo, balance_repo, provider_manager
+    text = await asyncio.to_thread(
+        format_monitoring_dashboard, servers, snapshot, stats_repo, balance_repo, provider_manager
     )
 
     # Send as the single live section screen (deletes this chat's previous one).

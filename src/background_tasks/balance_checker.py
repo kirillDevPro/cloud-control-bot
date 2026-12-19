@@ -94,10 +94,13 @@ async def _maybe_alert_low_balance(
             f"Low balance detected for {alias}: ${current_value:.2f} < ${threshold:.2f}"
         )
 
-    days_left = await asyncio.to_thread(
-        balance_repo.estimate_days_until_empty,
-        provider_alias=alias,
-    )
+    try:
+        days_left = await asyncio.to_thread(
+            balance_repo.estimate_days_until_empty, provider_alias=alias,
+        )
+    except Exception:
+        logger.exception("Forecast unavailable for %s, sending the measured balance", alias)
+        days_left = None
     delivered = await send_low_balance_notification(
         bot=bot,
         admin_ids=admin_ids,
@@ -200,7 +203,10 @@ async def balance_checker(
                         # Offload blocking JSON I/O so it doesn't stall the event loop.
                         # History is saved regardless of the alert on/off switch.
                         if provider.should_save_balance_history():
-                            await asyncio.to_thread(balance_repo.add_record, balance_record)
+                            try:
+                                await asyncio.to_thread(balance_repo.add_record, balance_record)
+                            except Exception:
+                                logger.exception("Cannot save balance history for %s", alias)
 
                         # Low-balance threshold handling (prepaid only). The threshold
                         # comparison and the recovery re-arm run regardless of the on/off

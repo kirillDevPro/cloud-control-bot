@@ -1,5 +1,6 @@
 """Balance router for provider balances, history, and settings views."""
 
+import asyncio
 import logging
 
 from aiogram import F, Router
@@ -47,7 +48,7 @@ async def cmd_balance(
         None.
     """
     # Use the helper to collect balance data
-    provider_balances = collect_provider_balances(balance_repo, provider_manager)
+    provider_balances = await asyncio.to_thread(collect_provider_balances, balance_repo, provider_manager)
 
     # Format and send as the single live section screen (replaces the previous one)
     text = format_balance_main(provider_balances)
@@ -92,10 +93,12 @@ async def callback_balance_provider(
     supports_balance = provider.supports_balance()
 
     # Get the latest balance record from history for this alias
-    latest_record = balance_repo.get_latest_record(provider_alias=provider_alias)
+    latest_record = await asyncio.to_thread(balance_repo.get_latest_record, provider_alias=provider_alias)
 
     # Compute burn-rate statistics via linear regression for this alias
-    burn_result = balance_repo.calculate_burn_rate_regression(provider_alias=provider_alias)
+    burn_result = await asyncio.to_thread(
+        balance_repo.calculate_burn_rate_regression, provider_alias=provider_alias
+    )
     burn_rate = burn_result.burn_rate
     days_left = burn_result.days_left
     trend = burn_result.trend
@@ -183,7 +186,9 @@ async def callback_balance_history(
     await callback.answer()
 
     # Fetch records for the period (all providers or a specific alias)
-    records = balance_repo.get_recent_records(days=period, provider_alias=provider_filter)
+    records = await asyncio.to_thread(
+        balance_repo.get_recent_records, days=period, provider_alias=provider_filter
+    )
 
     # Collect provider emojis keyed by alias
     provider_emojis = {}
@@ -223,7 +228,7 @@ async def callback_balance_back_to_main(
     await callback.answer()
 
     # Use the helper to collect balance data (removes duplication)
-    provider_balances = collect_provider_balances(balance_repo, provider_manager)
+    provider_balances = await asyncio.to_thread(collect_provider_balances, balance_repo, provider_manager)
 
     # Format the message
     text = format_balance_main(provider_balances)

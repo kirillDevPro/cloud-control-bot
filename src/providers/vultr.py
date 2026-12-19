@@ -1,6 +1,7 @@
 """Vultr provider for working with the Vultr API v2."""
 
 import logging
+import math
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlencode
@@ -442,7 +443,12 @@ class VultrProvider(HttpClientMixin, BaseProvider, RetryMixin):
 
             data = await self._retry_with_backoff(make_request)
 
-            account = data.get("account", {})
+            account = data.get("account")
+            if not isinstance(account, dict):
+                raise ValueError("Missing Vultr account data")
+            api_balance = account.get("balance")
+            if type(api_balance) not in (int, float) or not math.isfinite(api_balance):
+                raise ValueError("Missing or invalid Vultr account balance")
 
             # Vultr reports balance as a negative credit (e.g. -25.50 => $25.50 left),
             # so flip the sign. A depleted/in-debt account makes the API value
@@ -450,7 +456,6 @@ class VultrProvider(HttpClientMixin, BaseProvider, RetryMixin):
             # PrepaidBalanceRecord (balance has ge=0) — clamp to 0.0 so the record
             # still constructs and the low-balance alert fires instead of being
             # silently skipped by balance_checker's except.
-            api_balance = account.get("balance", 0.0)
             real_balance = max(0.0, -1 * api_balance)
 
             # Parse the last payment date
