@@ -124,7 +124,6 @@ class AWSProvider(BaseProvider, RetryMixin):
         self._known_lightsail_regions: set[str] = set()
         self._saved_regions: set[str] = set()
         self._services: dict[str, str | None] | None = None
-        self._legacy_services: dict[str, str | None] = {}
         self._saved_server: Callable[[str], Server | None] | None = None
 
         # Semaphore limiting the number of concurrent requests
@@ -147,25 +146,30 @@ class AWSProvider(BaseProvider, RetryMixin):
         """Restore region coverage and retain a lookup for unconfirmed removals."""
         self._saved_server = lookup
         self._services = {}
-        self._legacy_services.clear()
         for server in servers:
             if server.provider != ProviderType.AWS or server.effective_alias != self.alias:
                 continue
             self._saved_regions.add(server.region)
-            service = server.aws_service
-            # Legacy EC2 and Lightsail shared the same key. EC2 IDs always
-            # start with i-, but a Lightsail name can have that prefix too.
-            if service is None and not server.id.partition(":")[2].startswith("i-"):
-                service = "lightsail"
-            # Only the legacy Lightsail parser populated hardware fields, even
-            # for zero RAM. Use this clue to probe the region, never to issue a
-            # power command for an ambiguous i-* name.
-            legacy_lightsail = service is None and server.ram_mb is not None
-            if service == "lightsail" or legacy_lightsail:
+            if self._stored_service(server) == "lightsail":
                 self._known_lightsail_regions.add(server.region)
-            if server.aws_service is None:
-                self._legacy_services[server.id] = "lightsail" if legacy_lightsail else service
-            self._services[server.id] = service
+            # Only an explicit service can authorize a power command. A legacy
+            # record has to be confirmed by a complete inventory first.
+            self._services[server.id] = server.aws_service
+
+    @staticmethod
+    def _stored_service(server: Server) -> str:
+        """Identify conflicts with legacy rows without granting power permissions.
+
+        The old Lightsail parser always wrote ram_mb (including zero). EC2
+        never wrote it and always used an i-* instance ID. Keep using that
+        distinction until a successful sync persists the explicit service.
+        """
+        if server.aws_service is not None:
+            return server.aws_service
+        instance_id = server.id.partition(":")[2]
+        if server.ram_mb is not None or not instance_id.startswith("i-"):
+            return "lightsail"
+        return "ec2"
 
     def _service_for(self, server_id: str) -> str | None:
         """Resolve the owning service without probing it with a power command."""
@@ -702,22 +706,15 @@ class AWSProvider(BaseProvider, RetryMixin):
             # Keep conflict detection separate from power authorization. A failed
             # JSON upgrade can leave a legacy row without its newly observed
             # service even after an intervening empty/partial inventory.
-            legacy = self._legacy_services.copy()
             for server in servers:
                 # The sync guards can retain a record after an empty or short
                 # response. Only the repository knows whether removal landed.
                 previous = self._services.get(server.id) if self._services else None
                 if self._saved_server is not None:
                     saved = self._saved_server(server.composite_key)
-                    previous = saved.aws_service if saved else None
-                    if saved is not None and previous is None:
-                        previous = legacy.get(server.id)
-                        legacy[server.id] = server.aws_service
-                    else:
-                        legacy.pop(server.id, None)
+                    previous = self._stored_service(saved) if saved is not None else None
                 if previous is not None and previous != server.aws_service:
                     raise AWSAPIError("AWS server identity changed service during sync")
-            self._legacy_services = legacy
             self._services = services
             return servers
         except AWSAPIError:
