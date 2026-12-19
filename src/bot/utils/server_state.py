@@ -19,6 +19,14 @@ _STATUS_MAP = {
 }
 
 
+def _apply_reading(server: Server, state: dict) -> dict:
+    """Suppress readings from a previous address while sync replaces the worker."""
+    if not server.enabled or state.get("source_ip", server.ip) != server.ip:
+        state = {}
+    server.status = _STATUS_MAP.get(state.get("status"), ServerStatus.UNKNOWN)
+    return state
+
+
 def apply_server_status(server: Server, shared_state: DictProxy) -> dict:
     """Set a server's display status and return the same reading for its detail lines."""
     try:
@@ -26,8 +34,7 @@ def apply_server_status(server: Server, shared_state: DictProxy) -> dict:
     except (OSError, EOFError) as exc:
         logger.warning("Could not read worker state for %s: %s", server.composite_key, exc)
         state = {}
-    server.status = _STATUS_MAP.get(state.get("status"), ServerStatus.UNKNOWN)
-    return state
+    return _apply_reading(server, state)
 
 
 def apply_shared_status(servers: list[Server], shared_state: DictProxy) -> dict[str, dict]:
@@ -40,6 +47,7 @@ def apply_shared_status(servers: list[Server], shared_state: DictProxy) -> dict[
         logger.warning("Could not read worker states: %s", exc)
         snapshot = {}
     for server in servers:
-        state = snapshot.get(server.composite_key, {})
-        server.status = _STATUS_MAP.get(state.get("status"), ServerStatus.UNKNOWN)
+        key = server.composite_key
+        if not _apply_reading(server, snapshot.get(key, {})):
+            snapshot.pop(key, None)
     return snapshot

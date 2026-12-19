@@ -7,15 +7,12 @@ from multiprocessing import Queue
 from multiprocessing.managers import DictProxy
 from multiprocessing.synchronize import Event as EventType
 from queue import Full
-from typing import Literal
 
 import ping3
 
 from ..models import PingResult, PingStatus
+from ..models.ping_result import ServerStatusType
 from ..utils.logger import setup_worker_logger
-
-# Type alias for a server's status value
-ServerStatusType = Literal["online", "offline", "unknown"]
 
 # Base module-level logger
 logger = logging.getLogger(__name__)
@@ -143,31 +140,28 @@ def ping_worker_function(
     # Composite key for shared_state (avoids server ID clashes across providers)
     server_key = f"{provider_alias}:{server_id}"
 
-    # Status last SUCCESSFULLY delivered to the main process. The result's
-    # previous_status is taken from this (not from shared_state) so a result
-    # dropped on a full queue does not erase the transition: the next cycle still
-    # reports prev != current and the notification fires.
+    # A worker owns the debounce counter. A surviving Manager can seed a
+    # crash-restarted worker, but the queue must keep working without it.
     last_sent_status: ServerStatusType = "unknown"
-
-    # Initialize / inherit this server's shared_state entry (atomically). A
-    # crash-restart via monitor_workers does NOT delete the entry, so preserving it
-    # keeps the transition baseline (last status + consecutive_failures) — resetting
-    # to "unknown" would duplicate a "down" alert or miss a "recovery". A genuinely
-    # new server (or one restarted via stop_worker, which deletes the entry) starts
-    # fresh at "unknown".
-    with shared_state_lock:
-        existing = shared_state.get(server_key)
-        if existing is None:
-            shared_state[server_key] = {
-                "status": "unknown",
-                "last_ping_time": None,
-                "response_time_ms": None,
-                "consecutive_failures": 0,
-            }
-        else:
-            status = existing.get("status", "unknown")
-            if status in ("online", "offline", "unknown"):
-                last_sent_status = status
+    consecutive_failures = 0
+    try:
+        with shared_state_lock:
+            existing = shared_state.get(server_key)
+            if existing and existing.get("source_ip") == server_ip:
+                previous = existing.get("status")
+                if previous in ("online", "offline", "unknown"):
+                    last_sent_status = previous
+                consecutive_failures = existing.get("consecutive_failures", 0)
+            else:
+                shared_state[server_key] = {
+                    "source_ip": server_ip,
+                    "status": "unknown",
+                    "last_ping_time": None,
+                    "response_time_ms": None,
+                    "consecutive_failures": 0,
+                }
+    except (OSError, EOFError) as exc:
+        worker_logger.warning("Cannot restore previous worker state: %s", exc)
 
     try:
         # Worker main loop
@@ -180,41 +174,25 @@ def ping_worker_function(
                 ip=server_ip, timeout=ping_timeout, attempts=ping_attempts
             )
 
-            # Compute consecutive_failures and current_status (atomically under the lock).
-            # Initialize the variables with safe defaults.
-            consecutive_failures = 0
-            current_status: ServerStatusType = "unknown"
+            current_status: ServerStatusType
+            if status == PingStatus.SUCCESS:
+                consecutive_failures = 0
+                current_status = "online"
+            else:
+                consecutive_failures += 1
+                current_status = "offline" if consecutive_failures >= ping_attempts else "unknown"
 
             try:
-                # CRITICAL: the read-modify-write on shared_state must be atomic
                 with shared_state_lock:
-                    # Read the previous state to advance the failure counter
-                    prev_state = shared_state.get(server_key, {})
-
-                    # Update the consecutive failure counter
-                    if status == PingStatus.SUCCESS:
-                        consecutive_failures = 0
-                    else:
-                        consecutive_failures = prev_state.get("consecutive_failures", 0) + 1
-
-                    # Derive the status from the failure count
-                    if status == PingStatus.SUCCESS:
-                        current_status = "online"
-                    elif consecutive_failures >= ping_attempts:
-                        current_status = "offline"
-                    else:
-                        current_status = "unknown"
-
-                    # Write the new state back
                     shared_state[server_key] = {
+                        "source_ip": server_ip,
                         "status": current_status,
                         "last_ping_time": ping_start_time.isoformat(),
                         "response_time_ms": response_time_ms,
                         "consecutive_failures": consecutive_failures,
                     }
-            except Exception as e:
-                worker_logger.error(f"Failed to update shared_state: {e}", exc_info=True)
-                # The variables were already initialized with defaults above
+            except (OSError, EOFError) as exc:
+                worker_logger.warning("Cannot publish worker state: %s", exc)
 
             # Build the result with the computed consecutive_failures, current_status
             # and previous_status.
@@ -222,6 +200,7 @@ def ping_worker_function(
             result = PingResult(
                 server_id=server_id,
                 provider_type=provider_alias,
+                source_ip=server_ip,
                 timestamp=ping_start_time,
                 status=status,
                 response_time_ms=response_time_ms,

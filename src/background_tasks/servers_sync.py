@@ -16,7 +16,7 @@ from ..storage.service_checks_store import get_checks
 from ..storage import ServersRepository, SqliteStatisticsRepository
 from ..exceptions import is_transient_error
 from .ping_processor import forget_server
-from .service_checks import forget_server_checks, mark_check_dirty
+from .service_checks import forget_server_checks, reschedule_check
 from ..bot.utils.power import clear_operation_cooldown
 from ..bot.notifications import (
     render_error_message,
@@ -689,11 +689,12 @@ async def servers_sync_task(
                     clear_operation_cooldown(server.composite_key)
                     forget_server(server.composite_key)
                     forget_server_checks(server.composite_key)
-                for server, _old_ip in ip_changed_servers:
-                    forget_server(server.composite_key)
+                for server, old_ip in ip_changed_servers:
+                    if old_ip == server.ip:
+                        continue
                     for check in get_checks(server.composite_key):
                         if check.enabled and check.type != CheckType.HTTP:
-                            mark_check_dirty(server.composite_key, check.check_id)
+                            reschedule_check(server.composite_key, check.check_id)
 
                 # Log information about servers whose removal was skipped
                 skipped_count = sync_result.get("skipped_removal_count", 0)
@@ -796,7 +797,7 @@ async def servers_sync_task(
                     except Exception as e:
                         logger.error(f"Failed to send notification for removed server: {e}")
 
-                # Process servers whose IP changed (critical for monitoring)
+                # Apply address and monitoring eligibility changes.
                 for server, old_ip in ip_changed_servers:
                     composite_key = server.composite_key
 
@@ -805,10 +806,12 @@ async def servers_sync_task(
                             # Restart the worker against the new IP (also (re)starts
                             # a server that regained a pingable IP — restart_worker
                             # handles the "no running worker" case).
-                            ping_manager.restart_worker(
-                                composite_key, reason=f"IP changed: {old_ip} -> {server.ip}"
+                            reason = (
+                                f"IP changed: {old_ip} -> {server.ip}"
+                                if old_ip != server.ip else "Monitoring enabled"
                             )
-                            logger.info(f"IP changed: {server.name} {old_ip} -> {server.ip}")
+                            ping_manager.restart_worker(composite_key, reason=reason)
+                            logger.info("%s: %s", server.name, reason)
                         else:
                             # Became unmonitorable (e.g. AWS lost its public IP):
                             # stop the worker instead of pinging an unreachable

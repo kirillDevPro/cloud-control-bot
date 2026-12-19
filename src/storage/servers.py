@@ -281,7 +281,7 @@ class ServersRepository(BaseRepository[Server]):
                 - added_servers: list[Server] - list of added servers
                 - removed_servers: list[Server] - list of removed servers
                 - updated_servers: list[Server] - list of updated servers
-                - ip_changed_servers: list[tuple[Server, str]] - servers whose IP changed
+                - ip_changed_servers: list[tuple[Server, str]] - servers whose IP or monitoring eligibility changed
                   (new server, old IP) - require restarting their worker
                 - unchanged_count: int - number of servers with no changes
                 - skipped_removal_count: int - number of servers skipped during removal
@@ -352,8 +352,8 @@ class ServersRepository(BaseRepository[Server]):
 
                 # Check whether the data changed
                 if self._server_data_changed(existing, api_server):
-                    # Check whether the IP changed (critical for restarting the worker)
-                    if existing.ip != api_server.ip:
+                    # A provider may correct eligibility without changing the address.
+                    if existing.ip != api_server.ip or existing.enabled != api_server.enabled:
                         ip_changed_servers.append((api_server, existing.ip))
                     result_map[key] = api_server
                     updated_servers.append(api_server)

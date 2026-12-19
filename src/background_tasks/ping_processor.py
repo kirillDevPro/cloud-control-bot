@@ -13,7 +13,7 @@ from queue import Empty
 
 from aiogram import Bot
 
-from ..models import PingResult
+from ..models import PingResult, Server
 from ..storage import ServersRepository, SqliteStatisticsRepository
 from ..bot.notifications import (
     render_message,
@@ -196,6 +196,51 @@ async def _periodic_batch_flush(
         raise
 
 
+def _current_target(
+    servers_repo: ServersRepository, server_key: str, result: PingResult
+) -> Server | None:
+    """Live IPC must match the exact account, enabled server and probed address."""
+    server = servers_repo.get_by_composite_key(server_key)
+    if not server or not server.enabled or server.composite_key != server_key:
+        return None
+    return server if server.ip == result.source_ip else None
+
+
+async def _notify_transition(
+    bot: Bot, admin_ids: list[int], servers_repo: ServersRepository,
+    server_key: str, result: PingResult,
+) -> None:
+    """Only mark a confirmed delivery against a target that is still current."""
+    previous = _last_notified_status.get(server_key, "unknown")
+    if result.current_status == "offline" and previous != "offline":
+        direction = "down"
+    elif result.current_status == "online" and previous == "offline":
+        direction = "up"
+    else:
+        return
+    if not _should_send_notification(server_key, direction):
+        return
+    # A batch flush may have yielded after the initial acceptance check.
+    server = _current_target(servers_repo, server_key, result)
+    if server is None:
+        return
+    if direction == "down":
+        delivered = await send_server_down_notification(
+            bot=bot, admin_ids=admin_ids, server_name=server.name,
+            server_ip=server.ip, error=result.error,
+        )
+    else:
+        delivered = await send_server_up_notification(
+            bot=bot, admin_ids=admin_ids, server_name=server.name,
+            server_ip=server.ip, response_time_ms=result.response_time_ms,
+        )
+    if not delivered:
+        logger.warning("%s alert for %s not delivered, will retry", direction, server_key)
+    elif _current_target(servers_repo, server_key, result) is not None:
+        _record_notification_sent(server_key, direction)
+        _last_notified_status[server_key] = result.current_status
+
+
 async def ping_results_processor(
     bot: Bot,
     ping_results_queue: Queue,
@@ -268,72 +313,12 @@ async def ping_results_processor(
             # must NEVER kill the processor — it is the only task that turns pings
             # into alerts/stats, so its death silently stops all monitoring.
             try:
-                # Append the result to the batch (IN MEMORY, not written to the DB immediately)
-                # Use the Lock to guard against race conditions
+                if _current_target(servers_repo, server_key, result) is None:
+                    continue
                 async with _batch_storage_lock:
                     _append_to_batch_locked(result, server_key)
-
-                # Check whether the batch needs to be flushed
                 await _check_and_flush_batch(stats_repo, bot, admin_ids)
-
-                # Look up the server info by composite key
-                # IMPORTANT: result.provider_type holds the provider_alias (e.g. "hetzner_prod"),
-                # not the provider type ("hetzner"). Use get_by_composite_key for a correct lookup.
-                server = servers_repo.get_by_composite_key(server_key)
-
-                if not server:
-                    logger.warning(f"Server not found by composite key: {server_key}")
-                    continue
-
-                # Decide notifications from the worker-computed current_status, but gate
-                # delivery on a processor-side "last notified" status (advanced only on a
-                # confirmed delivery). A send that fails is therefore RETRIED on the next
-                # result instead of being silently consumed by the worker's one-shot
-                # prev->current transition. The per-direction cooldown still throttles
-                # flapping; both the cooldown and the notified-status advance only on success.
-                current_status = result.current_status
-                last_notified = _last_notified_status.get(server_key, "unknown")
-
-                if current_status == "offline" and last_notified != "offline":
-                    # Server is down and admins have not yet been told it is down.
-                    if _should_send_notification(server_key, "down"):
-                        delivered = await send_server_down_notification(
-                            bot=bot,
-                            admin_ids=admin_ids,
-                            server_name=server.name,
-                            server_ip=server.ip,
-                            error=result.error,
-                        )
-                        if delivered:
-                            _record_notification_sent(server_key, "down")
-                            _last_notified_status[server_key] = "offline"
-                        else:
-                            logger.warning(
-                                f"Down alert for {server_key} not delivered to any admin; "
-                                f"will retry on the next result"
-                            )
-                    else:
-                        logger.debug(f"Skipping offline notification for {server_key} (cooldown)")
-                elif current_status == "online" and last_notified == "offline":
-                    # Server recovered and admins were previously told it was down.
-                    if _should_send_notification(server_key, "up"):
-                        delivered = await send_server_up_notification(
-                            bot=bot,
-                            admin_ids=admin_ids,
-                            server_name=server.name,
-                            server_ip=server.ip,
-                            response_time_ms=result.response_time_ms,
-                        )
-                        if delivered:
-                            _record_notification_sent(server_key, "up")
-                            _last_notified_status[server_key] = "online"
-                        else:
-                            logger.warning(
-                                f"Recovery alert for {server_key} not delivered to any admin; "
-                                f"will retry on the next result"
-                            )
-                    else:
-                        logger.debug(f"Skipping online notification for {server_key} (cooldown)")
+                await _notify_transition(bot, admin_ids, servers_repo, server_key, result)
             except Exception as e:
                 # Log and move on to the next result; one bad result/send can never
                 # terminate the result-draining loop.

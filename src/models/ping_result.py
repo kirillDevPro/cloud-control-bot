@@ -35,7 +35,10 @@ class PingResult(BaseModel):
 
     server_id: str = Field(..., description="Server ID")
 
-    provider_type: str = Field(..., description="Provider type (vultr, hetzner, etc.)")
+    provider_type: str = Field(..., description="Provider alias used in the composite server key")
+
+    # Always present on the live IPC path. Historical SQLite rows have no address.
+    source_ip: str | None = None
 
     timestamp: datetime = Field(default_factory=datetime.now, description="Ping execution time")
 

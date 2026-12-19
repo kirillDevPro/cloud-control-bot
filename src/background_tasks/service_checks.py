@@ -120,6 +120,12 @@ def reset_ssl_alert_for(composite_key: str, check_id: str) -> None:
     _last_ssl_alert_at.pop((composite_key, check_id), None)
 
 
+def reschedule_check(composite_key: str, check_id: str) -> None:
+    """Probe a new address promptly, preserving any outstanding recovery alert."""
+    _next_run_at[(composite_key, check_id)] = 0.0
+    reset_ssl_alert_for(composite_key, check_id)
+
+
 def mark_check_dirty(composite_key: str, check_id: str) -> None:
     """Force a check to run promptly and re-evaluate its alert state after a config change.
 
@@ -135,11 +141,10 @@ def mark_check_dirty(composite_key: str, check_id: str) -> None:
         None.
     """
     key = (composite_key, check_id)
-    _next_run_at[key] = 0.0  # < any monotonic value -> due next cycle
+    reschedule_check(composite_key, check_id)
     _last_notified_check_status.pop(key, None)
     for direction in ("down", "up"):
         _last_check_notification_time.pop((composite_key, check_id, direction), None)
-    reset_ssl_alert_for(composite_key, check_id)
 
 
 def forget_check(composite_key: str, check_id: str) -> None:
@@ -591,7 +596,7 @@ async def _run_cycle(
             if server.composite_key not in addresses:
                 continue
             if check.type != CheckType.HTTP and addresses[server.composite_key] != server.ip:
-                mark_check_dirty(*key)
+                reschedule_check(*key)
                 continue
             current.append((server, check, outcome))
         return current
