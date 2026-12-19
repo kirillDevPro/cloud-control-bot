@@ -29,6 +29,7 @@ class BaseRepository(Generic[T]):
             file_path: Path to the JSON file
         """
         self.file_path = file_path
+        self._recovery_backup: Path | None = None
         self._ensure_file_exists()
 
     def _ensure_file_exists(self) -> None:
@@ -71,18 +72,28 @@ class BaseRepository(Generic[T]):
                     if isinstance(data, (list, dict)):
                         return data
                     logger.error("Unexpected JSON type in %s: %s", self.file_path, type(data))
-            # Close the input before attempting a rename on Windows.
-            backup_corrupt_file(self.file_path)
+            self._preserve_damaged_source()
             empty = self._get_empty_data()
             self._write_json(empty)
             return empty
         except OSError as exc:
             raise FileStorageError(f"Failed to read {self.file_path}: {exc}") from exc
 
+    def _preserve_damaged_source(self) -> None:
+        """Keep a single backup of each damaged input until replacement succeeds."""
+        try:
+            previous = self._recovery_backup
+            if (previous is None or not previous.is_file()
+                    or previous.read_bytes() != self.file_path.read_bytes()):
+                self._recovery_backup = backup_corrupt_file(self.file_path, keep_source=True)
+        except OSError as exc:
+            raise FileStorageError(f"Cannot preserve {self.file_path}: {exc}") from exc
+
     def _write_json(self, data: Any) -> None:
         """Write atomically, retaining the repository's datetime serialization."""
         try:
             write_json_atomic(self.file_path, data, default=str)
+            self._recovery_backup = None
         except (OSError, TypeError, ValueError, RecursionError) as exc:
             raise FileStorageError(f"Failed to write {self.file_path}: {exc}") from exc
 

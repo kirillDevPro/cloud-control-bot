@@ -9,9 +9,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from ..exceptions import FileStorageError
 from .base import BaseRepository
-from .json_files import backup_corrupt_file
 
 logger = logging.getLogger(__name__)
 
@@ -246,7 +244,6 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
         """
         super().__init__(file_path)
         self._history_lock = threading.Lock()
-        self._recovery_backup: Path | None = None
 
     def _get_empty_data(self) -> list:
         """Return an empty list for initialization."""
@@ -292,15 +289,8 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
 
     def _replace_history(self, records: list[BalanceRecord], damaged: bool) -> None:
         if damaged:
-            try:
-                previous = self._recovery_backup
-                if (previous is None or not previous.is_file()
-                        or previous.read_bytes() != self.file_path.read_bytes()):
-                    self._recovery_backup = backup_corrupt_file(self.file_path, keep_source=True)
-            except OSError as exc:
-                raise FileStorageError(f"Cannot preserve balance history: {exc}") from exc
+            self._preserve_damaged_source()
         self._write_json([r.model_dump() for r in records])
-        self._recovery_backup = None
 
     def add_record(self, record: BalanceRecord) -> None:
         """Append one reading without retaining invalid or non-finite historical rows."""
@@ -487,7 +477,7 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
         # Derive the deposit and sample set from the same history snapshot.
         records = [
             r for r in self.get_all_records()
-            if isinstance(r, PrepaidBalanceRecord)
+            if isinstance(r, PrepaidBalanceRecord) and r.timestamp <= now
             and (r.provider_alias == provider_alias if provider_alias
                  else not provider or r.provider_type == provider)
         ]
@@ -571,8 +561,7 @@ class BalanceRepository(BaseRepository[BalanceRecord]):
         days_left: float | None = None
         if burn_rate > 0:
             current_balance = records[-1].effective_balance
-            if current_balance > 0:
-                days_left = current_balance / burn_rate
+            days_left = max(0.0, current_balance) / burn_rate
 
         return BurnRateResult(
             burn_rate=burn_rate if burn_rate > 0 else None,
