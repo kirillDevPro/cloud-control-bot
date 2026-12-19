@@ -722,7 +722,10 @@ async def servers_sync_task(
                         if await asyncio.shield(update):
                             pending_tombstones.clear()
                     except asyncio.CancelledError:
-                        await update
+                        try:
+                            await update
+                        except Exception:
+                            logger.exception("Statistics update failed during shutdown")
                         raise
                     except Exception:
                         logger.exception("Statistics update deferred until the next sync")
@@ -832,6 +835,11 @@ async def servers_sync_task(
                         )
                     except Exception as e:
                         logger.error(f"Failed to send notification for removed server: {e}")
+
+                # A rolled-back removal may still have a much older tombstone.
+                # Wait until its new grace period has been committed.
+                if pending_tombstones:
+                    continue
 
                 # Physically purge the statistics of servers tombstoned past the grace
                 # window. Driven from here rather than from a statistics writer: removing
