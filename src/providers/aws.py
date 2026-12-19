@@ -57,14 +57,6 @@ MAX_CONCURRENT_REQUESTS = 10
 # Maximum number of pagination pages (guard against an infinite loop)
 MAX_PAGINATION_PAGES = 100
 
-# Regions where Lightsail is unavailable (determined automatically by a test).
-# These regions are skipped when fetching Lightsail instances.
-LIGHTSAIL_UNAVAILABLE_REGIONS = [
-    "ap-northeast-3",  # Osaka, Japan
-    "sa-east-1",  # São Paulo, Brazil
-    "us-west-1",  # N. California
-]
-
 # Configuration for boto3 clients
 BOTO3_CONFIG = Config(
     connect_timeout=10,  # Connection timeout
@@ -130,12 +122,9 @@ class AWSProvider(BaseProvider, RetryMixin):
         self._target_regions: list[str] | None = regions
         self._all_regions_cache: list[str] | None = None
 
-        # Fetch keys ("<service>:<region>") that held at least one server the last time
-        # EVERY fetch answered. A transient failure of one of these must never be reported
-        # as "no servers there": the region is UNKNOWN this cycle, not empty. None means
-        # no such complete answer has been seen yet, so NOTHING may be called empty —
-        # the state this attribute is in after every process restart.
-        self._populated_fetches: frozenset[str] | None = None
+        # Automatic discovery intersects the enabled EC2 regions with the SDK's
+        # Lightsail endpoints. An explicit list may include newly launched regions.
+        self._lightsail_regions: set[str] | None = None
 
         # Semaphore limiting the number of concurrent requests
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
@@ -187,18 +176,20 @@ class AWSProvider(BaseProvider, RetryMixin):
 
             response = await self._retry_with_backoff(fetch_regions)
 
-            regions = [r["RegionName"] for r in response.get("Regions", [])]
+            regions = [r["RegionName"] for r in response["Regions"]]
+            if (
+                not regions
+                or len(regions) > MAX_REGIONS
+                or any(not isinstance(region, str) or not region.strip() for region in regions)
+                or len(set(regions)) != len(regions)
+            ):
+                raise AWSAPIError("Invalid or incomplete AWS region list")
 
-            if not regions:
-                logger.warning("No AWS regions found")
-                regions = ["us-east-1"]  # Fallback
-
-            # Cap the count as a safety limit
-            if len(regions) > MAX_REGIONS:
-                logger.warning(
-                    f"Found {len(regions)} regions, " f"capping at {MAX_REGIONS}"
-                )
-                regions = regions[:MAX_REGIONS]
+            if self.enable_lightsail:
+                supported = set(session.get_available_regions("lightsail"))
+                if not supported:
+                    raise AWSAPIError("No Lightsail region metadata available")
+                self._lightsail_regions = supported
 
             self._all_regions_cache = regions
             return regions
@@ -481,6 +472,8 @@ class AWSProvider(BaseProvider, RetryMixin):
             Server: The server object
         """
         instance_id = instance["InstanceId"]
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise AWSAPIError(f"Missing EC2 instance ID in {region}")
 
         # Read the name from the tags
         name = instance_id
@@ -541,6 +534,8 @@ class AWSProvider(BaseProvider, RetryMixin):
             Server: The server object
         """
         instance_id = instance["name"]  # Lightsail uses the name as the ID
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise AWSAPIError(f"Missing Lightsail instance ID in {region}")
         name = instance.get("name", instance_id)
 
         # Get the public IP. Lightsail without a public IP is not pingable from
@@ -595,112 +590,46 @@ class AWSProvider(BaseProvider, RetryMixin):
     # =========================================================================
 
     async def get_servers(self) -> list[Server]:
+        """Return a complete inventory or raise without authorizing any removals.
+
+        A formerly empty region can acquire instances between any two syncs.
+        Its previous contents cannot vouch for a failed fetch. All regional
+        requests finish before errors are classified so an IAM problem takes
+        priority over a transient outage elsewhere.
         """
-        Fetch all EC2 and Lightsail instances across all regions.
-
-        Returns:
-            List[Server]: List of all servers. A PARTIAL list is returned only when every
-            failed fetch was known EMPTY by a previous COMPLETE answer — never merely
-            unobserved, so a restart cannot downgrade the guarantee.
-
-        Raises:
-            AWSAuthenticationError: If persistent credential errors occur.
-            AWSPermissionError: If persistent permission errors occur.
-            AWSAPIError: On other fatal AWS API errors, and — re-raised as the original
-                transient error — whenever a transient per-region failure would otherwise
-                make this account look EMPTY or make a previously-populated region look
-                empty. Transient failures of regions that held no servers last time are
-                logged and skipped, and the partial list is returned.
-        """
-        all_servers: list[Server] = []
-
         try:
             regions = await self._get_target_regions()
-
-            # Build tasks to fetch servers from all regions in parallel, keeping a key
-            # per task so a gathered result can be attributed back to its fetch.
             tasks = []
-            fetch_keys: list[str] = []
-
             for region in regions:
                 if self.enable_ec2:
                     tasks.append(self._get_ec2_instances_in_region(region))
-                    fetch_keys.append(f"EC2:{region}")
-
-                if self.enable_lightsail:
+                if self.enable_lightsail and (
+                    self._lightsail_regions is None or region in self._lightsail_regions
+                ):
                     tasks.append(self._get_lightsail_instances_in_region(region))
-                    fetch_keys.append(f"Lightsail:{region}")
 
-            # Run all requests in parallel
+            if not tasks:
+                raise AWSAPIError("No AWS services or regions available for inventory")
+
             results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, (AWSAuthenticationError, AWSPermissionError)):
+                    raise result
 
-            # Process the results, tracking WHICH fetches failed and which held servers.
-            failed_keys: set[str] = set()
-            populated_keys: set[str] = set()
-            transient_error: BaseException | None = None
-            for key, result in zip(fetch_keys, results):
-                # BaseException, not Exception: gather(return_exceptions=True) puts a
-                # CancelledError in the slot of a child that was cancelled individually,
-                # and CancelledError is a BaseException. Matching only Exception would let
-                # it fall through BOTH branches below and vanish from every bucket — the
-                # exact "a failure counted as nothing" shape this accounting exists to end.
+            servers: list[Server] = []
+            for result in results:
+                # A cancelled sub-request is a BaseException value in gather.
                 if isinstance(result, BaseException):
-                    # Persistent auth/permission → propagate immediately so servers_sync
-                    # raises the immediate alert and does NOT treat a partial/empty list
-                    # as success (which would delete this account's servers).
-                    if isinstance(result, (AWSAuthenticationError, AWSPermissionError)):
-                        raise result
-                    # Transient region/service failure: remember it; whether it may be
-                    # skipped is decided below, once every result is in.
-                    logger.error(f"[FAIL] Error fetching servers from {key}: {result}")
-                    failed_keys.add(key)
-                    transient_error = transient_error or result
-                    continue
+                    raise result
+                if not isinstance(result, list):
+                    raise AWSAPIError("Invalid AWS regional inventory")
+                servers.extend(result)
 
-                # Type guard: verify that result is a list of servers
-                if isinstance(result, list):
-                    if result:
-                        populated_keys.add(key)
-                    all_servers.extend(result)
-
-            # A transient failure must never be reported as an EMPTY success. Three cases
-            # make this account look emptier than it is, and all three raise instead —
-            # then is_transient_error classifies the error transient, servers_sync
-            # debounces the alert over OUTAGE_ALERT_THRESHOLD cycles and removes nothing:
-            #   1. nothing was fetched at all, so the whole account reads as empty;
-            #   2. no baseline exists yet (first call, or every call since this process
-            #      started was itself partial), so NO failed fetch can be called empty
-            #      rather than unknown — without this, the first cycle after a restart
-            #      offers exactly the protection the old succeeded == 0 rule did;
-            #   3. a fetch that HELD servers failed, so its region reads as empty while it
-            #      is merely unknown — the removal guards would confirm the identical
-            #      missing set on the next cycle and wipe it.
-            known_populated = self._populated_fetches
-            if transient_error is not None and (
-                not all_servers
-                or known_populated is None
-                or bool(failed_keys & known_populated)
-            ):
-                raise transient_error
-
-            if failed_keys:
-                logger.warning(
-                    f"[WARN] {len(failed_keys)} AWS fetch(es) failed transiently and held "
-                    f"no servers last time; returning {len(all_servers)} servers from the "
-                    f"others: {sorted(failed_keys)}"
-                )
-            else:
-                # Only a COMPLETE answer can say a fetch is EMPTY rather than UNKNOWN, so
-                # the baseline is refreshed here and nowhere else. A partial return leaves
-                # it untouched: forgetting a region that merely failed is what would let a
-                # later failure of it pass as "known empty" for the rest of the process.
-                self._populated_fetches = frozenset(populated_keys)
-
-            return all_servers
-
+            # EC2 IDs and Lightsail names share the same region:id namespace.
+            if len({s.id for s in servers}) != len(servers):
+                raise AWSAPIError("Duplicate AWS server identity in inventory")
+            return servers
         except AWSAPIError:
-            # An already-typed AWS error (including auth/permission) — re-raise so
-            # is_transient_error can distinguish permanent errors from transient ones.
             raise
         except Exception as e:
             logger.error(f"[FAIL] Critical error fetching AWS servers: {e}")
@@ -761,11 +690,7 @@ class AWSProvider(BaseProvider, RetryMixin):
                 # limited number of cycles. Mirrors _get_all_regions / get_server.
                 raise
             except Exception as e:
-                # Transient failures (5xx/throttling/network/...) must propagate too,
-                # so get_servers can tell a FAILED region from a legitimately-empty one
-                # and never report a partial outage as an empty "success". It re-raises
-                # whenever the result would be empty or a previously-populated fetch
-                # failed; otherwise it keeps per-region resilience.
+                # A failed region invalidates the whole inventory for this sync.
                 logger.error(
                     f"[FAIL] Error fetching {service_label} in {region}: {e}", exc_info=True
                 )
@@ -796,10 +721,19 @@ class AWSProvider(BaseProvider, RetryMixin):
             # ALL iteration must happen inside asyncio.to_thread.
             paginator = ec2.get_paginator("describe_instances")
             all_instances: list[dict[str, Any]] = []
-            # Iterate over pages (MaxResults is the page size)
+            complete = False
             for page in paginator.paginate(MaxResults=100):
-                for reservation in page.get("Reservations", []):
-                    all_instances.extend(reservation.get("Instances", []))
+                reservations = page.get("Reservations")
+                if not isinstance(reservations, list):
+                    raise AWSAPIError(f"Malformed EC2 reservations in {region}")
+                for reservation in reservations:
+                    instances = reservation.get("Instances")
+                    if not isinstance(instances, list):
+                        raise AWSAPIError(f"Malformed EC2 instances in {region}")
+                    all_instances.extend(instances)
+                complete = not page.get("NextToken")
+            if not complete:
+                raise AWSAPIError(f"Incomplete EC2 pagination in {region}")
             return all_instances
 
         return await self._get_instances_in_region(
@@ -818,8 +752,7 @@ class AWSProvider(BaseProvider, RetryMixin):
             region: AWS region.
 
         Returns:
-            list[Server]: Parsed Lightsail instances from the region, or an
-            empty list when Lightsail is unavailable there.
+            list[Server]: Parsed Lightsail instances from the region.
 
         Raises:
             AWSAuthenticationError: If credentials are invalid.
@@ -827,10 +760,6 @@ class AWSProvider(BaseProvider, RetryMixin):
             AWSAPIError: If pagination exceeds MAX_PAGINATION_PAGES or another fetch
                 fails, so a truncated or failed result is never returned as complete.
         """
-        # Skip regions where Lightsail is unavailable
-        if region in LIGHTSAIL_UNAVAILABLE_REGIONS:
-            return []
-
         def sync_paginate(lightsail: Any) -> list[dict[str, Any]]:
             """Page through get_instances via pageToken and return all instances.
 
@@ -840,39 +769,25 @@ class AWSProvider(BaseProvider, RetryMixin):
             Returns:
                 list[dict[str, Any]]: Raw Lightsail instance dictionaries.
             """
-            # Lightsail supports pagination via pageToken
             all_instances: list[dict[str, Any]] = []
-            page_token = None
-            page_count = 0
-
-            while True:
-                page_count += 1
-                if page_count > MAX_PAGINATION_PAGES:
-                    # RAISE rather than return what was collected: a truncated list is a
-                    # PARTIAL failure, and returning it as a success is the same
-                    # empty/short-success bug get_servers now guards against — the
-                    # removal guards would see the identical missing set twice and
-                    # confirm it. Raising marks this fetch failed instead.
-                    raise AWSAPIError(
-                        f"Page limit exceeded ({MAX_PAGINATION_PAGES}) for Lightsail "
-                        f"in region {region}; the API may be returning a bad pageToken"
-                    )
-
-                params: dict[str, str] = {}
-                if page_token:
-                    params["pageToken"] = page_token
-
+            params: dict[str, str] = {}
+            seen_tokens: set[str] = set()
+            for _ in range(MAX_PAGINATION_PAGES):
                 response = lightsail.get_instances(**params)
-                all_instances.extend(response.get("instances", []))
+                instances = response.get("instances")
+                if not isinstance(instances, list):
+                    raise AWSAPIError(f"Malformed Lightsail instances in {region}")
+                all_instances.extend(instances)
 
-                # Check whether there are more pages
-                page_token = response.get("nextPageToken")
+                token = response.get("nextPageToken")
+                if token is None or token == "":
+                    return all_instances
+                if not isinstance(token, str) or not token.strip() or token in seen_tokens:
+                    raise AWSAPIError(f"Invalid Lightsail pagination token in {region}")
+                seen_tokens.add(token)
+                params["pageToken"] = token
 
-                # Guard against None, empty string, whitespace (as in Vultr)
-                if not page_token or not isinstance(page_token, str) or not page_token.strip():
-                    break
-
-            return all_instances
+            raise AWSAPIError(f"Lightsail page limit exceeded in {region}")
 
         return await self._get_instances_in_region(
             region,
