@@ -231,7 +231,7 @@ class HetznerProvider(BaseProvider, HttpClientMixin, RetryMixin):
         last_page: int | None = None
         page_size = per_page
         for page in range(1, MAX_PAGINATION_PAGES + 1):
-            url = f"{self.base_url}{endpoint}?page={page}&per_page={per_page}"
+            url = f"{self.base_url}{endpoint}?page={page}&per_page={page_size}"
             data = await self._retry_with_backoff(lambda: self._get_json(url))
 
             items = data.get(data_key) if isinstance(data, dict) else None
@@ -249,7 +249,7 @@ class HetznerProvider(BaseProvider, HttpClientMixin, RetryMixin):
                 raise HetznerAPIError(f"Invalid page number or size for {endpoint}")
             # A change in the offset multiplier can skip IDs even with consecutive
             # page numbers. Accept a provider cap on the first page only.
-            if (page > 1 and size != page_size) or len(items) > size:
+            if size > per_page or (page > 1 and size != page_size) or len(items) > size:
                 raise HetznerAPIError(f"Inconsistent page size for {endpoint}")
             page_size = size
 
