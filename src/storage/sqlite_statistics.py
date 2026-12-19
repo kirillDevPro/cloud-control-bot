@@ -4,7 +4,9 @@ import sqlite3
 import logging
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from contextlib import contextmanager
@@ -15,6 +17,41 @@ from ..models.service_check import CheckStatus, ServiceCheckResult
 from .sqlite_statistics_schema import SQLITE_STATISTICS_SCHEMA
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class _HourlyTotals:
+    """One batch's contribution to a single ping or service-check hour."""
+
+    successful: int = 0
+    failed: int = 0
+    timeout: int = 0
+    total_ms: float = 0.0
+    min_ms: float | None = None
+    max_ms: float | None = None
+
+    def add(self, success: bool, timeout: bool, latency_ms: float | None) -> None:
+        """Count every attempt, but only measure latency for successful attempts."""
+        if success:
+            self.successful += 1
+            if latency_ms is not None:
+                self.total_ms += latency_ms
+                if self.min_ms is None or latency_ms < self.min_ms:
+                    self.min_ms = latency_ms
+                if self.max_ms is None or latency_ms > self.max_ms:
+                    self.max_ms = latency_ms
+        elif timeout:
+            self.timeout += 1
+        else:
+            self.failed += 1
+
+    def values(self) -> tuple:
+        """Return the common counters and latency columns in insertion order."""
+        return (
+            self.successful + self.failed + self.timeout,
+            self.successful, self.failed, self.timeout,
+            self.total_ms, self.min_ms, self.max_ms,
+        )
 
 
 class SqliteStatisticsRepository:
@@ -268,170 +305,59 @@ class SqliteStatisticsRepository:
         if not results:
             return
 
+        # Fold repeated samples before taking the shared read/write lock. Each
+        # hour gets one atomic increment, even on a retry after a long outage.
+        totals: dict[tuple[str, str, int], _HourlyTotals] = defaultdict(_HourlyTotals)
+        errors = []
+        for result in results:
+            key = (result.server_id, result.provider_type, self._get_hour_timestamp(result.timestamp))
+            success = result.status == PingStatus.SUCCESS
+            totals[key].add(success, result.status == PingStatus.TIMEOUT, result.response_time_ms)
+            if not success:
+                errors.append(result)
+
         try:
             with self._locked_connection() as conn:
-                for result in results:
-                    # Determine the hour bucket
-                    hour_ts = self._get_hour_timestamp(result.timestamp)
-
-                    # Update the aggregates
-                    self._update_hourly_stats(conn, result, hour_ts)
-
-                    # Record an error row if needed
-                    if result.status in (PingStatus.FAILED, PingStatus.TIMEOUT):
-                        self._add_error(conn, result)
-
-                # Prune old ping data (only — the check tables have their own prune)
+                now = int(time.time())
+                # Scalar min/max return NULL if either operand is NULL. Coalesce
+                # keeps the measured value across hours that started with failures.
+                conn.executemany(
+                    """
+                    INSERT INTO hourly_stats (
+                        server_id, provider_type, hour_timestamp,
+                        total_pings, successful_pings, failed_pings, timeout_pings,
+                        total_response_time_ms, min_response_time_ms, max_response_time_ms,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(server_id, provider_type, hour_timestamp) DO UPDATE SET
+                        total_pings = total_pings + excluded.total_pings,
+                        successful_pings = successful_pings + excluded.successful_pings,
+                        failed_pings = failed_pings + excluded.failed_pings,
+                        timeout_pings = timeout_pings + excluded.timeout_pings,
+                        total_response_time_ms = total_response_time_ms + excluded.total_response_time_ms,
+                        min_response_time_ms = COALESCE(
+                            MIN(min_response_time_ms, excluded.min_response_time_ms),
+                            min_response_time_ms, excluded.min_response_time_ms),
+                        max_response_time_ms = COALESCE(
+                            MAX(max_response_time_ms, excluded.max_response_time_ms),
+                            max_response_time_ms, excluded.max_response_time_ms),
+                        updated_at = excluded.updated_at
+                    """,
+                    ((*key, *row.values(), now, now) for key, row in totals.items()),
+                )
+                for result in errors:
+                    self._add_error(conn, result)
+                for server_id, alias in {(r.server_id, r.provider_type) for r in errors}:
+                    self._limit_errors(conn, server_id, alias)
                 self._cleanup_ping_data(conn)
 
         except sqlite3.Error as e:
             logger.error(f"Failed to save batch: {e}", exc_info=True)
             raise DatabaseError(f"Failed to save the statistics batch: {e}") from e
 
-    def _update_hourly_stats(
-        self, conn: sqlite3.Connection, result: PingResult, hour_ts: int
-    ) -> None:
-        """
-        Update the hourly aggregates for a single ping result.
-
-        Inserts a new row for the hour bucket or updates the existing one,
-        incrementing the per-status counters and recomputing the response-time
-        totals (sum/min/max are only updated for successful pings).
-
-        Args:
-            conn: Active SQLite connection (within a transaction).
-            result: The ping result to fold into the aggregates.
-            hour_ts: Unix timestamp of the start of the result's hour bucket.
-        """
-        # Fetch the current aggregates if they exist
-        row = conn.execute(
-            """
-            SELECT
-                total_pings,
-                successful_pings,
-                failed_pings,
-                timeout_pings,
-                total_response_time_ms,
-                min_response_time_ms,
-                max_response_time_ms
-            FROM hourly_stats
-            WHERE server_id = ? AND provider_type = ? AND hour_timestamp = ?
-            """,
-            (result.server_id, result.provider_type, hour_ts),
-        ).fetchone()
-
-        now_ts = int(datetime.now().timestamp())
-
-        if row:
-            # Update the existing row
-            total_pings = row["total_pings"] + 1
-            successful_pings = row["successful_pings"] + (
-                1 if result.status == PingStatus.SUCCESS else 0
-            )
-            failed_pings = row["failed_pings"] + (1 if result.status == PingStatus.FAILED else 0)
-            timeout_pings = row["timeout_pings"] + (1 if result.status == PingStatus.TIMEOUT else 0)
-
-            # Update response time (only for successful pings)
-            if result.status == PingStatus.SUCCESS and result.response_time_ms is not None:
-                total_response_time_ms = row["total_response_time_ms"] + result.response_time_ms
-                min_response_time_ms = (
-                    min(row["min_response_time_ms"], result.response_time_ms)
-                    if row["min_response_time_ms"] is not None
-                    else result.response_time_ms
-                )
-                max_response_time_ms = (
-                    max(row["max_response_time_ms"], result.response_time_ms)
-                    if row["max_response_time_ms"] is not None
-                    else result.response_time_ms
-                )
-            else:
-                total_response_time_ms = row["total_response_time_ms"]
-                min_response_time_ms = row["min_response_time_ms"]
-                max_response_time_ms = row["max_response_time_ms"]
-
-            conn.execute(
-                """
-                UPDATE hourly_stats
-                SET
-                    total_pings = ?,
-                    successful_pings = ?,
-                    failed_pings = ?,
-                    timeout_pings = ?,
-                    total_response_time_ms = ?,
-                    min_response_time_ms = ?,
-                    max_response_time_ms = ?,
-                    updated_at = ?
-                WHERE server_id = ? AND provider_type = ? AND hour_timestamp = ?
-                """,
-                (
-                    total_pings,
-                    successful_pings,
-                    failed_pings,
-                    timeout_pings,
-                    total_response_time_ms,
-                    min_response_time_ms,
-                    max_response_time_ms,
-                    now_ts,
-                    result.server_id,
-                    result.provider_type,
-                    hour_ts,
-                ),
-            )
-        else:
-            # Create a new row
-            total_pings = 1
-            successful_pings = 1 if result.status == PingStatus.SUCCESS else 0
-            failed_pings = 1 if result.status == PingStatus.FAILED else 0
-            timeout_pings = 1 if result.status == PingStatus.TIMEOUT else 0
-
-            if result.status == PingStatus.SUCCESS and result.response_time_ms is not None:
-                total_response_time_ms = result.response_time_ms
-                min_response_time_ms = result.response_time_ms
-                max_response_time_ms = result.response_time_ms
-            else:
-                total_response_time_ms = 0.0
-                min_response_time_ms = None
-                max_response_time_ms = None
-
-            conn.execute(
-                """
-                INSERT INTO hourly_stats (
-                    server_id,
-                    provider_type,
-                    hour_timestamp,
-                    total_pings,
-                    successful_pings,
-                    failed_pings,
-                    timeout_pings,
-                    total_response_time_ms,
-                    min_response_time_ms,
-                    max_response_time_ms,
-                    created_at,
-                    updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    result.server_id,
-                    result.provider_type,
-                    hour_ts,
-                    total_pings,
-                    successful_pings,
-                    failed_pings,
-                    timeout_pings,
-                    total_response_time_ms,
-                    min_response_time_ms,
-                    max_response_time_ms,
-                    now_ts,
-                    now_ts,
-                ),
-            )
-
     def _add_error(self, conn: sqlite3.Connection, result: PingResult) -> None:
         """
         Insert a failed/timeout ping into the ping_errors table.
-
-        After inserting, trims the server's error rows down to
-        MAX_ERRORS_PER_SERVER.
 
         Args:
             conn: Active SQLite connection (within a transaction).
@@ -458,9 +384,6 @@ class SqliteStatisticsRepository:
             ),
         )
 
-        # Cap the number of stored errors
-        self._limit_errors(conn, result.server_id, result.provider_type)
-
     def _limit_errors(self, conn: sqlite3.Connection, server_id: str, provider_type: str) -> None:
         """
         Delete the oldest errors beyond MAX_ERRORS_PER_SERVER for a server.
@@ -479,7 +402,7 @@ class SqliteStatisticsRepository:
             WHERE id IN (
                 SELECT id FROM ping_errors
                 WHERE server_id = ? AND provider_type = ?
-                ORDER BY timestamp DESC
+                ORDER BY timestamp DESC, id DESC
                 LIMIT -1 OFFSET ?
             )
             """,
@@ -521,121 +444,65 @@ class SqliteStatisticsRepository:
         if not results:
             return
 
+        totals: dict[tuple[str, str, str, int], _HourlyTotals] = defaultdict(_HourlyTotals)
+        errors = []
+        ssl_states = []
+        for result in results:
+            key = (
+                result.server_id, result.provider_alias, result.check_id,
+                self._get_hour_timestamp(result.timestamp),
+            )
+            totals[key].add(
+                result.status in self._CHECK_SUCCESS_STATUSES,
+                result.status == CheckStatus.TIMEOUT,
+                result.latency_ms,
+            )
+            if result.status in self._CHECK_ERROR_STATUSES:
+                errors.append(result)
+            if result.days_until_expiry is not None or result.not_after is not None:
+                ssl_states.append(result)
+
         try:
             with self._locked_connection() as conn:
-                for result in results:
-                    hour_ts = self._get_hour_timestamp(result.timestamp)
-                    self._update_check_hourly_stats(conn, result, hour_ts)
-                    if result.status in self._CHECK_ERROR_STATUSES:
-                        self._add_check_error(conn, result)
-                    if result.days_until_expiry is not None or result.not_after is not None:
-                        self._upsert_ssl_state(conn, result)
-
-                # Prune old check data (only — the ping tables have their own prune)
+                now = int(time.time())
+                conn.executemany(
+                    """
+                    INSERT INTO check_hourly_stats (
+                        server_id, provider_alias, check_id, hour_timestamp,
+                        total_checks, successful_checks, failed_checks, timeout_checks,
+                        total_latency_ms, min_latency_ms, max_latency_ms, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(server_id, provider_alias, check_id, hour_timestamp) DO UPDATE SET
+                        total_checks = total_checks + excluded.total_checks,
+                        successful_checks = successful_checks + excluded.successful_checks,
+                        failed_checks = failed_checks + excluded.failed_checks,
+                        timeout_checks = timeout_checks + excluded.timeout_checks,
+                        total_latency_ms = total_latency_ms + excluded.total_latency_ms,
+                        min_latency_ms = COALESCE(MIN(min_latency_ms, excluded.min_latency_ms),
+                                                  min_latency_ms, excluded.min_latency_ms),
+                        max_latency_ms = COALESCE(MAX(max_latency_ms, excluded.max_latency_ms),
+                                                  max_latency_ms, excluded.max_latency_ms),
+                        updated_at = excluded.updated_at
+                    """,
+                    ((*key, *row.values(), now, now) for key, row in totals.items()),
+                )
+                for result in errors:
+                    self._add_check_error(conn, result)
+                for server_id, alias, check_id in {
+                    (r.server_id, r.provider_alias, r.check_id) for r in errors
+                }:
+                    self._limit_check_errors(conn, server_id, alias, check_id)
+                for result in ssl_states:
+                    self._upsert_ssl_state(conn, result)
                 self._cleanup_check_data(conn)
 
         except sqlite3.Error as e:
             logger.error(f"Failed to save check batch: {e}", exc_info=True)
             raise DatabaseError(f"Failed to save the service-check batch: {e}") from e
 
-    def _update_check_hourly_stats(
-        self, conn: sqlite3.Connection, result: ServiceCheckResult, hour_ts: int
-    ) -> None:
-        """
-        Fold one service-check result into its hourly aggregate row.
-
-        Inserts a new row for the check's hour bucket or updates the existing one,
-        incrementing the per-status counters and (for successful checks) the latency
-        totals. Mirrors _update_hourly_stats for the ping path.
-
-        Args:
-            conn: Active SQLite connection (within a transaction).
-            result: The service-check result to fold in.
-            hour_ts: Unix timestamp of the start of the result's hour bucket.
-
-        Returns:
-            None.
-        """
-        is_success = result.status in self._CHECK_SUCCESS_STATUSES
-        is_timeout = result.status == CheckStatus.TIMEOUT
-        is_failed = not is_success and not is_timeout
-        has_latency = is_success and result.latency_ms is not None
-
-        row = conn.execute(
-            """
-            SELECT total_checks, successful_checks, failed_checks, timeout_checks,
-                   total_latency_ms, min_latency_ms, max_latency_ms
-            FROM check_hourly_stats
-            WHERE server_id = ? AND provider_alias = ? AND check_id = ? AND hour_timestamp = ?
-            """,
-            (result.server_id, result.provider_alias, result.check_id, hour_ts),
-        ).fetchone()
-
-        now_ts = int(datetime.now().timestamp())
-
-        if row:
-            total = row["total_checks"] + 1
-            successful = row["successful_checks"] + (1 if is_success else 0)
-            failed = row["failed_checks"] + (1 if is_failed else 0)
-            timeout = row["timeout_checks"] + (1 if is_timeout else 0)
-            if has_latency:
-                total_latency = row["total_latency_ms"] + result.latency_ms
-                min_latency = (
-                    min(row["min_latency_ms"], result.latency_ms)
-                    if row["min_latency_ms"] is not None
-                    else result.latency_ms
-                )
-                max_latency = (
-                    max(row["max_latency_ms"], result.latency_ms)
-                    if row["max_latency_ms"] is not None
-                    else result.latency_ms
-                )
-            else:
-                total_latency = row["total_latency_ms"]
-                min_latency = row["min_latency_ms"]
-                max_latency = row["max_latency_ms"]
-
-            conn.execute(
-                """
-                UPDATE check_hourly_stats
-                SET total_checks = ?, successful_checks = ?, failed_checks = ?,
-                    timeout_checks = ?, total_latency_ms = ?, min_latency_ms = ?,
-                    max_latency_ms = ?, updated_at = ?
-                WHERE server_id = ? AND provider_alias = ? AND check_id = ? AND hour_timestamp = ?
-                """,
-                (
-                    total, successful, failed, timeout,
-                    total_latency, min_latency, max_latency, now_ts,
-                    result.server_id, result.provider_alias, result.check_id, hour_ts,
-                ),
-            )
-        else:
-            latency = result.latency_ms if has_latency else None
-            conn.execute(
-                """
-                INSERT INTO check_hourly_stats (
-                    server_id, provider_alias, check_id, hour_timestamp,
-                    total_checks, successful_checks, failed_checks, timeout_checks,
-                    total_latency_ms, min_latency_ms, max_latency_ms, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    result.server_id, result.provider_alias, result.check_id, hour_ts,
-                    1,
-                    1 if is_success else 0,
-                    1 if is_failed else 0,
-                    1 if is_timeout else 0,
-                    latency if latency is not None else 0.0,
-                    latency,
-                    latency,
-                    now_ts,
-                    now_ts,
-                ),
-            )
-
     def _add_check_error(self, conn: sqlite3.Connection, result: ServiceCheckResult) -> None:
         """
-        Insert a failed service-check into check_errors and trim per (server, check).
+        Insert a failed service check into check_errors.
 
         Args:
             conn: Active SQLite connection (within a transaction).
@@ -660,7 +527,6 @@ class SqliteStatisticsRepository:
                 int(datetime.now().timestamp()),
             ),
         )
-        self._limit_check_errors(conn, result.server_id, result.provider_alias, result.check_id)
 
     def _limit_check_errors(
         self, conn: sqlite3.Connection, server_id: str, provider_alias: str, check_id: str
@@ -687,7 +553,7 @@ class SqliteStatisticsRepository:
             WHERE id IN (
                 SELECT id FROM check_errors
                 WHERE server_id = ? AND provider_alias = ? AND check_id = ?
-                ORDER BY timestamp DESC
+                ORDER BY timestamp DESC, id DESC
                 LIMIT -1 OFFSET ?
             )
             """,
@@ -893,7 +759,7 @@ class SqliteStatisticsRepository:
                     """
                     SELECT * FROM ping_errors
                     WHERE server_id = ? AND provider_type = ? AND timestamp >= ?
-                    ORDER BY timestamp DESC
+                    ORDER BY timestamp DESC, id DESC
                     LIMIT ?
                     """,
                     (server_id, provider_type, cutoff_ts, limit),
