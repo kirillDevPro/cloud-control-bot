@@ -122,10 +122,6 @@ class AWSProvider(BaseProvider, RetryMixin):
         self._target_regions: list[str] | None = regions
         self._all_regions_cache: list[str] | None = None
 
-        # Automatic discovery intersects the enabled EC2 regions with the SDK's
-        # Lightsail endpoints. An explicit list may include newly launched regions.
-        self._lightsail_regions: set[str] | None = None
-
         # Semaphore limiting the number of concurrent requests
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 
@@ -185,12 +181,6 @@ class AWSProvider(BaseProvider, RetryMixin):
             ):
                 raise AWSAPIError("Invalid or incomplete AWS region list")
 
-            if self.enable_lightsail:
-                supported = set(session.get_available_regions("lightsail"))
-                if not supported:
-                    raise AWSAPIError("No Lightsail region metadata available")
-                self._lightsail_regions = supported
-
             self._all_regions_cache = regions
             return regions
 
@@ -223,6 +213,28 @@ class AWSProvider(BaseProvider, RetryMixin):
             return self._target_regions
 
         return await self._get_all_regions()
+
+    async def _get_lightsail_regions(self, regions: list[str]) -> set[str]:
+        """Resolve Lightsail coverage from AWS, independently of local SDK metadata."""
+        if not self.enable_lightsail:
+            return set()
+        if self._target_regions is not None:
+            return set(regions)
+
+        client = await self._get_lightsail_client("us-east-1")
+        response = await self._retry_with_backoff(lambda: asyncio.to_thread(client.get_regions))
+        entries = response.get("regions")
+        if not isinstance(entries, list) or not entries:
+            raise AWSAPIError("Missing Lightsail region list")
+        supported: set[str] = set()
+        for entry in entries:
+            name = entry.get("name") if isinstance(entry, dict) else None
+            if not isinstance(name, str) or not name.strip() or name in supported:
+                raise AWSAPIError("Invalid Lightsail region list")
+            supported.add(name)
+        if supported.isdisjoint(regions):
+            raise AWSAPIError("No enabled AWS regions in Lightsail region list")
+        return supported
 
     async def _get_cached_client(self, cache: dict[str, Any], region: str, service: str) -> Any:
         """
@@ -599,13 +611,12 @@ class AWSProvider(BaseProvider, RetryMixin):
         """
         try:
             regions = await self._get_target_regions()
+            lightsail_regions = await self._get_lightsail_regions(regions)
             tasks = []
             for region in regions:
                 if self.enable_ec2:
                     tasks.append(self._get_ec2_instances_in_region(region))
-                if self.enable_lightsail and (
-                    self._lightsail_regions is None or region in self._lightsail_regions
-                ):
+                if region in lightsail_regions:
                     tasks.append(self._get_lightsail_instances_in_region(region))
 
             if not tasks:
@@ -721,8 +732,8 @@ class AWSProvider(BaseProvider, RetryMixin):
             # ALL iteration must happen inside asyncio.to_thread.
             paginator = ec2.get_paginator("describe_instances")
             all_instances: list[dict[str, Any]] = []
-            complete = False
-            for page in paginator.paginate(MaxResults=100):
+            seen_tokens: set[str] = set()
+            for page_number, page in enumerate(paginator.paginate(MaxResults=100), 1):
                 reservations = page.get("Reservations")
                 if not isinstance(reservations, list):
                     raise AWSAPIError(f"Malformed EC2 reservations in {region}")
@@ -731,10 +742,15 @@ class AWSProvider(BaseProvider, RetryMixin):
                     if not isinstance(instances, list):
                         raise AWSAPIError(f"Malformed EC2 instances in {region}")
                     all_instances.extend(instances)
-                complete = not page.get("NextToken")
-            if not complete:
-                raise AWSAPIError(f"Incomplete EC2 pagination in {region}")
-            return all_instances
+                token = page.get("NextToken")
+                if token is None or token == "":
+                    return all_instances
+                if not isinstance(token, str) or not token.strip() or token in seen_tokens:
+                    raise AWSAPIError(f"Invalid EC2 pagination token in {region}")
+                if page_number >= MAX_PAGINATION_PAGES:
+                    raise AWSAPIError(f"EC2 page limit exceeded in {region}")
+                seen_tokens.add(token)
+            raise AWSAPIError(f"Incomplete EC2 pagination in {region}")
 
         return await self._get_instances_in_region(
             region,

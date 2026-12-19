@@ -225,6 +225,10 @@ provider list to maintain by hand:
 `{SUFFIX}` matches `[A-Z0-9_]+` (the full pattern is e.g. `^HETZNER_([A-Z0-9_]+)_API_KEY$`).
 
 The display name is generated automatically: `Hetzner (prod)`, `Vultr`, `AWS (prod)`, etc.
+
+Automatic AWS inventory discovery uses `ec2:DescribeRegions` and `lightsail:GetRegions`
+in addition to the instance listing permissions. If region discovery fails, the bot
+keeps that account's saved servers until a complete sync succeeds.
 The suffix `main` is hidden, so `VULTR_MAIN_API_KEY` simply shows as `Vultr`. Add a second
 account by adding another suffix, e.g. `HETZNER_STAGING_API_KEY`.
 
