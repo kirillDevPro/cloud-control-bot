@@ -2,8 +2,6 @@
 
 import asyncio
 import logging
-import threading
-import time
 from multiprocessing.managers import DictProxy
 
 from aiogram import Router, F
@@ -27,6 +25,7 @@ from ..utils import (
     apply_shared_status,
     show_screen,
 )
+from ..utils.power import finish_power_action, reserve_power_action
 from ..utils.server_lookup import resolve_server
 from ..utils.server_state import apply_server_status
 from ...storage.service_checks_store import get_checks
@@ -43,230 +42,112 @@ logger = logging.getLogger(__name__)
 # Create the router for server management
 servers_router = Router(name="servers")
 
-# Cooldown between operations (seconds)
-OPERATION_COOLDOWN = 30
-
 # Delay before returning to the control screen after a power operation (seconds)
 OPERATION_RESULT_DELAY = 3
 
-# Lock for atomic cooldown operations (prevents the TOCTOU race condition)
-_cooldown_lock = threading.Lock()
 
-# Per-composite_key timestamp of the last power operation. Bot-process-local: the
-# cooldown is only consulted by bot handlers, never by workers, so it must NOT
-# live in the worker-shared DictProxy. Keyed by composite_key (not bare id) to
-# avoid cross-account collisions when two providers expose the same server id.
-_operation_cooldowns: dict[str, float] = {}
-
-
-def try_acquire_cooldown(server_key: str) -> tuple[bool, int]:
-    """Atomically check the cooldown and set the operation time if allowed.
-
-    Resolves a TOCTOU race condition: check and set run under a single Lock.
-    If the cooldown has elapsed, immediately stores the new operation time.
-
-    Args:
-        server_key: Composite key of the server (alias:server_id).
-
-    Returns:
-        A tuple of ``(operation_allowed, seconds_until_allowed)``.
-    """
-    now = time.time()
-
-    with _cooldown_lock:
-        last_operation = _operation_cooldowns.get(server_key)
-
-        if last_operation is None:
-            # First operation - allow it and store the time
-            _operation_cooldowns[server_key] = now
-            return True, 0
-
-        time_passed = now - last_operation
-
-        if time_passed >= OPERATION_COOLDOWN:
-            # Cooldown has elapsed - allow it and update the time
-            _operation_cooldowns[server_key] = now
-            return True, 0
-        else:
-            # Cooldown has not elapsed - reject
-            remaining = int(OPERATION_COOLDOWN - time_passed)
-            return False, remaining
-
-
-def clear_operation_cooldown(server_key: str) -> None:
-    """Reset the cooldown for a server, usually after a failed operation.
-
-    Args:
-        server_key: Composite key of the server (alias:server_id).
-
-    Returns:
-        None.
-    """
-    with _cooldown_lock:
-        _operation_cooldowns.pop(server_key, None)
-
-
-async def _fetch_power_status(provider_manager: ProviderManager, server: Server) -> str | None:
-    """Fetch the current power_status of a server from its provider.
-
-    Args:
-        provider_manager: Cloud provider manager.
-        server: Server to query by effective alias and provider id.
-
-    Returns:
-        The power_status string, or None when the provider is unavailable,
-        errors, or returns no server.
-    """
-    provider = provider_manager.get_provider(server.effective_alias)
-    if not provider:
-        logger.warning(f"Provider {server.effective_alias} not available")
-        return None
-
-    try:
-        api_server = await provider.get_server(server.id)
-        return api_server.power_status if api_server else None
-    except Exception as e:
-        logger.error(
-            f"Failed to get server data from {server.effective_alias}: {e}", exc_info=True
-        )
-        return None
-
-
-def _server_supports_graceful(provider_manager: ProviderManager, server: Server) -> bool:
-    """Check whether the server's provider supports graceful shutdown (ACPI).
-
-    Used to conditionally show the graceful shutdown button in the control
-    keyboard. If the provider is unavailable, returns False (button hidden).
-
-    Args:
-        provider_manager: Cloud provider manager.
-        server: Server whose provider capability is checked.
-
-    Returns:
-        True if the provider supports graceful shutdown for this server.
-    """
-    provider = provider_manager.get_provider(server.effective_alias)
-    return bool(provider and provider.supports_graceful_shutdown(server.id))
-
-
-async def _acquire_cooldown_and_provider(
+async def render_server_control(
     callback: CallbackQuery,
     server: Server,
-    provider_manager: ProviderManager,
-) -> BaseProvider | None:
-    """Atomically acquire the cooldown and resolve a power-operation provider.
-
-    On failure it answers the user itself (and rolls back the cooldown if the
-    provider is unavailable) and returns None.
-
-    Args:
-        callback: Callback query to answer on cooldown/provider failures.
-        server: Server whose composite key is used for cooldown tracking.
-        provider_manager: Cloud provider manager used to resolve the provider.
-
-    Returns:
-        The provider ready for the operation, or None when the operation should
-        stop before calling a provider method.
-    """
-    can_execute, remaining = try_acquire_cooldown(server.composite_key)
-    if not can_execute:
-        await callback.answer(
-            plural("srv.cooldown_wait", remaining),
-            show_alert=True,
-        )
-        return None
-
-    provider = provider_manager.get_provider(server.effective_alias)
-    if not provider:
-        # Reset the cooldown since the operation did not run
-        clear_operation_cooldown(server.composite_key)
-        await callback.answer(
-            _("srv.provider_unavailable", provider=server.effective_alias), show_alert=True
-        )
-        return None
-
-    return provider
-
-
-async def _execute_power_action(
-    callback: CallbackQuery,
-    server: Server,
-    provider: BaseProvider,
-    action: str,
-    *,
-    loading_text: str,
+    provider: BaseProvider | None,
+    shared_state: DictProxy,
+    stats_repo: SqliteStatisticsRepository | None = None,
 ) -> None:
-    """Execute a power operation and render the control screen afterward.
-
-    The cooldown must already be acquired by the caller (see _acquire_cooldown_and_provider).
-    On failure/error it rolls back the cooldown.
-
-    Args:
-        callback: Callback query that owns the message being edited.
-        server: Server receiving the operation.
-        provider: The server's provider.
-        action: Operation name ("start", "stop", "reboot", or "shutdown").
-        loading_text: Loading-indicator text for callback.answer.
-
-    Returns:
-        None.
-    """
-    await callback.answer(loading_text)
-
-    try:
-        if action == "start":
-            success = await provider.start_server(server.id)
-        elif action == "stop":
-            success = await provider.stop_server(server.id)
-        elif action == "reboot":
-            success = await provider.reboot_server(server.id)
-        elif action == "shutdown":
-            success = await provider.shutdown_server(server.id)
-        else:
-            # Defensive guard: action is validated upstream, so this is unreachable.
-            # The query was already answered above, so a second answer would be a no-op.
-            clear_operation_cooldown(server.composite_key)
-            logger.warning(f"Unknown power action: {action}")
-            return
-
-        # Reset the cooldown if the operation failed
-        if not success:
-            clear_operation_cooldown(server.composite_key)
-
-        # Format the result
-        text = format_operation_result(action, server.get_display_name(), success)
-        await safe_edit_message(callback, text)
-
-        # After a few seconds return to the control screen
-        await asyncio.sleep(OPERATION_RESULT_DELAY)
-
-        # Fetch updated info via the already-known provider
-        power_status: str | None = None
+    """Use one control screen for opening, refreshing, and returning from an action."""
+    power_status = None
+    if provider is not None:
         try:
             api_server = await provider.get_server(server.id)
             if api_server:
                 power_status = api_server.power_status
         except Exception as e:
-            # power_status stays None (handled in format_server_control_details)
             logger.warning(f"Failed to get server status from {server.effective_alias}: {e}")
 
-        text = format_server_control_details(server, power_status)
-        await safe_edit_message(
-            callback,
-            text,
-            get_server_control_keyboard(
-                server.composite_key,
-                power_status,
-                provider.supports_graceful_shutdown(server.id),
-                check_count=len(get_checks(server.composite_key)),
-            ),
+    stats = None
+    errors = None
+    if stats_repo is not None:
+        stats = await asyncio.to_thread(
+            stats_repo.get_recent_statistics, server.id, server.effective_alias, hours=24
         )
-    except Exception as e:
-        # Reset the cooldown on error
-        clear_operation_cooldown(server.composite_key)
-        logger.error(f"Failed to execute operation '{action}': {e}", exc_info=True)
-        text = format_operation_result(action, server.get_display_name(), False, localize_error(e))
-        await safe_edit_message(callback, text)
+        errors = await asyncio.to_thread(
+            stats_repo.get_recent_errors, server.id, server.effective_alias, limit=5
+        )
+
+    state = apply_server_status(server, shared_state)
+    await safe_edit_message(
+        callback,
+        format_server_control_details(server, power_status, state, stats, errors),
+        get_server_control_keyboard(
+            server.composite_key,
+            power_status,
+            bool(provider and provider.supports_graceful_shutdown(server.id)),
+            check_count=len(get_checks(server.composite_key)),
+        ),
+    )
+
+
+async def _execute_power_action(
+    callback: CallbackQuery,
+    server: Server,
+    provider: BaseProvider | None,
+    action: str,
+    *,
+    loading_text: str,
+    shared_state: DictProxy,
+) -> None:
+    """Settle an action before editing Telegram so display failures cannot repeat it."""
+    if not provider:
+        await callback.answer(
+            _("srv.provider_unavailable", provider=server.effective_alias), show_alert=True
+        )
+        return
+    if action == "shutdown" and not provider.supports_graceful_shutdown(server.id):
+        await callback.answer(_("common.unknown_operation"), show_alert=True)
+        return
+    operation = {
+        "start": provider.start_server,
+        "stop": provider.stop_server,
+        "reboot": provider.reboot_server,
+        "shutdown": provider.shutdown_server,
+    }.get(action)
+    if operation is None:
+        await callback.answer(_("common.unknown_operation"), show_alert=True)
+        return
+
+    key = server.composite_key
+    reservation, remaining = reserve_power_action(key)
+    if reservation is None:
+        await callback.answer(plural("srv.cooldown_wait", remaining), show_alert=True)
+        return
+
+    keep_cooldown = False
+    error = None
+    try:
+        await callback.answer(loading_text)
+        if not reservation.is_current(key):
+            return
+        # Once dispatched, cancellation or an exception can leave the outcome
+        # uncertain. Keep a cooldown unless the provider explicitly rejects it.
+        keep_cooldown = True
+        try:
+            success = await operation(server.id)
+            keep_cooldown = success
+        except Exception as exc:
+            logger.error(f"Failed to execute operation '{action}': {exc}", exc_info=True)
+            success = False
+            error = localize_error(exc)
+    finally:
+        finish_power_action(key, reservation, keep_cooldown)
+
+    apply_server_status(server, shared_state)
+    text = format_operation_result(action, server.get_display_name(), success, error)
+    await safe_edit_message(callback, text)
+    if error is not None:
+        return
+
+    await asyncio.sleep(OPERATION_RESULT_DELAY)
+    if reservation.is_current(key):
+        await render_server_control(callback, server, provider, shared_state)
 
 
 def _parse_confirm_action(callback_data: str, base_prefix: str) -> tuple[str | None, str | None]:
@@ -517,28 +398,8 @@ async def callback_server_control(
 
     # Show the loading indicator
     await callback.answer(_("srv.loading_data"))
-
-    # Fetch current info from the provider
-    power_status = await _fetch_power_status(provider_manager, server)
-
-    # Get the current state from shared_state (use the server's composite_key)
-    state = apply_server_status(server, shared_state)
-
-    # Get 24-hour statistics and the last 5 ping results
-    stats_24h = stats_repo.get_recent_statistics(server.id, server.effective_alias, hours=24)
-    recent_errors = stats_repo.get_recent_errors(server.id, server.effective_alias, limit=5)
-
-    text = format_server_control_details(server, power_status, state, stats_24h, recent_errors)
-    supports_graceful = _server_supports_graceful(provider_manager, server)
-    await safe_edit_message(
-        callback,
-        text,
-        get_server_control_keyboard(
-            server.composite_key,
-            power_status,
-            supports_graceful,
-            check_count=len(get_checks(server.composite_key)),
-        ),
+    await render_server_control(
+        callback, server, provider_manager.get_provider(server.effective_alias), shared_state, stats_repo
     )
 
 
@@ -567,16 +428,10 @@ async def callback_server_start(
     server = await resolve_server(callback, servers_repo, "server_start_")
     if not server:
         return
-    apply_server_status(server, shared_state)
-
-    provider = await _acquire_cooldown_and_provider(
-        callback, server, provider_manager
-    )
-    if not provider:
-        return
+    provider = provider_manager.get_provider(server.effective_alias)
 
     await _execute_power_action(
-        callback, server, provider, "start", loading_text=_("srv.starting")
+        callback, server, provider, "start", loading_text=_("srv.starting"), shared_state=shared_state
     )
 
 
@@ -690,13 +545,7 @@ async def callback_server_confirm(
     server = await resolve_server(callback, servers_repo, prefix)
     if not server:
         return
-    apply_server_status(server, shared_state)
-
-    provider = await _acquire_cooldown_and_provider(
-        callback, server, provider_manager
-    )
-    if not provider:
-        return
+    provider = provider_manager.get_provider(server.effective_alias)
 
     loading_texts = {
         "stop": _("srv.stopping"),
@@ -705,7 +554,7 @@ async def callback_server_confirm(
     }
     loading_text = loading_texts.get(action, _("srv.performing_operation"))
     await _execute_power_action(
-        callback, server, provider, action, loading_text=loading_text
+        callback, server, provider, action, loading_text=loading_text, shared_state=shared_state
     )
 
 
@@ -715,6 +564,7 @@ async def callback_server_cancel(
     callback: CallbackQuery,
     servers_repo: ServersRepository,
     provider_manager: ProviderManager,
+    shared_state: DictProxy,
 ) -> None:
     """Cancel a pending power-operation confirmation.
 
@@ -724,6 +574,7 @@ async def callback_server_cancel(
         callback: Callback query carrying the operation and server key.
         servers_repo: Server repository.
         provider_manager: Cloud provider manager.
+        shared_state: Live ping state for the control screen.
 
     Returns:
         None.
@@ -739,21 +590,8 @@ async def callback_server_cancel(
         return
 
     await callback.answer(_("srv.operation_cancelled"))
-
-    # Fetch info from the provider API
-    power_status = await _fetch_power_status(provider_manager, server)
-
-    text = format_server_control_details(server, power_status)
-    supports_graceful = _server_supports_graceful(provider_manager, server)
-    await safe_edit_message(
-        callback,
-        text,
-        get_server_control_keyboard(
-            server.composite_key,
-            power_status,
-            supports_graceful,
-            check_count=len(get_checks(server.composite_key)),
-        ),
+    await render_server_control(
+        callback, server, provider_manager.get_provider(server.effective_alias), shared_state
     )
 
 
@@ -784,28 +622,8 @@ async def callback_server_refresh(
 
     # Show the loading indicator
     await callback.answer(_("srv.refreshing_data"))
-
-    # Fetch current info from the provider API
-    power_status = await _fetch_power_status(provider_manager, server)
-
-    # Get the current state from shared_state (use the server's composite_key)
-    state = apply_server_status(server, shared_state)
-
-    # Get 24-hour statistics and the last 5 ping results
-    stats_24h = stats_repo.get_recent_statistics(server.id, server.effective_alias, hours=24)
-    recent_errors = stats_repo.get_recent_errors(server.id, server.effective_alias, limit=5)
-
-    text = format_server_control_details(server, power_status, state, stats_24h, recent_errors)
-    supports_graceful = _server_supports_graceful(provider_manager, server)
-    await safe_edit_message(
-        callback,
-        text,
-        get_server_control_keyboard(
-            server.composite_key,
-            power_status,
-            supports_graceful,
-            check_count=len(get_checks(server.composite_key)),
-        ),
+    await render_server_control(
+        callback, server, provider_manager.get_provider(server.effective_alias), shared_state, stats_repo
     )
 
 

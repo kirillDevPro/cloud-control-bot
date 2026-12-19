@@ -15,6 +15,7 @@ from ..storage import ServersRepository, SqliteStatisticsRepository
 from ..exceptions import is_transient_error
 from .ping_processor import forget_server
 from .service_checks import forget_server_checks
+from ..bot.utils.power import clear_operation_cooldown
 from ..bot.notifications import (
     render_error_message,
     send_server_added_notification,
@@ -772,6 +773,7 @@ async def servers_sync_task(
 
                     # Drop the removed server's per-server notification state (anti-leak).
                     forget_server(composite_key)
+                    clear_operation_cooldown(composite_key)
                     # Drop the removed server's in-memory service-check alert/schedule
                     # state. Deliberately NOT deleting its persisted check config: a
                     # provider returning an erroneous empty list must not vaporize a

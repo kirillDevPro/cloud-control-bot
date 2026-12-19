@@ -25,7 +25,6 @@ from ...storage import ServersRepository, SqliteStatisticsRepository
 from ...storage.service_checks_store import add_check, delete_check, get_checks, update_check
 from ..filters.menu import MAIN_MENU_LABELS
 from ..formatters import format_check_detail, format_checks_list
-from ..formatters.servers import format_server_control_details
 from ..i18n import _
 from ..keyboards import (
     get_check_delete_confirm_keyboard,
@@ -34,13 +33,12 @@ from ..keyboards import (
     get_check_type_keyboard,
     get_checks_list_keyboard,
     get_main_menu_keyboard,
-    get_server_control_keyboard,
 )
 from ..utils import decode_callback_data, handle_telegram_errors, safe_edit_message, show_screen
 from ..utils.rich import blocks
 from ..utils.server_lookup import resolve_server
 from ..utils.server_state import apply_server_status
-from .servers import _fetch_power_status, _server_supports_graceful
+from .servers import render_server_control
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +164,7 @@ async def callback_checks_back(
     callback: CallbackQuery,
     servers_repo: ServersRepository,
     provider_manager: ProviderManager,
+    shared_state: DictProxy,
 ) -> None:
     """Return from the checks list to the server control screen.
 
@@ -173,6 +172,7 @@ async def callback_checks_back(
         callback: Callback query carrying the encoded server key.
         servers_repo: Server repository.
         provider_manager: Provider manager (for the live power status).
+        shared_state: Live ping state for the control screen.
 
     Returns:
         None.
@@ -180,19 +180,10 @@ async def callback_checks_back(
     server = await resolve_server(callback, servers_repo, "chk_back_")
     if not server:
         return
-    power_status = await _fetch_power_status(provider_manager, server)
-    supports_graceful = _server_supports_graceful(provider_manager, server)
-    await safe_edit_message(
-        callback,
-        format_server_control_details(server, power_status),
-        get_server_control_keyboard(
-            server.composite_key,
-            power_status,
-            supports_graceful,
-            check_count=len(get_checks(server.composite_key)),
-        ),
-    )
     await callback.answer()
+    await render_server_control(
+        callback, server, provider_manager.get_provider(server.effective_alias), shared_state
+    )
 
 
 @checks_router.callback_query(F.data.startswith("chk_add_"))
