@@ -66,22 +66,6 @@ class PingManager:
     PING_QUEUE_MAXSIZE = 5000
 
     @staticmethod
-    def _get_server_key(server: Server) -> str:
-        """
-        Return the composite key for a server (provider:server_id).
-
-        Used as the shared_state key; it prevents collisions when different
-        providers own servers that share the same ID.
-
-        Args:
-            server: The server.
-
-        Returns:
-            str: Composite key in the format "provider:server_id".
-        """
-        return server.composite_key
-
-    @staticmethod
     def _group_servers_by_provider(servers: list[Server]) -> dict[str, list[Server]]:
         """
         Group servers by their effective alias (the composite-key identity).
@@ -189,9 +173,7 @@ class PingManager:
 
         for server in enabled_servers:
             try:
-                # IMPORTANT: use the composite key for correct identification
-                composite_key = self._get_server_key(server)
-                self.start_worker(composite_key)
+                self.start_worker(server.composite_key)
                 started_count += 1
                 started_by_provider[server.effective_alias] += 1
             except Exception as e:
@@ -209,37 +191,23 @@ class PingManager:
         Start a worker for a specific server.
 
         Args:
-            server_id: Server ID or composite key in the format "provider:server_id".
+            server_id: Composite key in the format "provider_alias:server_id".
 
         Raises:
             ValueError: If the server is not found or is disabled.
         """
-        # Skip if a worker is already running
-        if server_id in self.workers:
-            logger.warning(f"Worker for {server_id} already running")
-            return
-
-        # Try to resolve the server.
-        # First check whether server_id is a composite key (contains ":")
-        if ":" in server_id:
-            # This is a composite key in the format "provider:server_id"
-            server = self.servers_repo.get_by_composite_key(server_id)
-        else:
-            # This is a plain ID (legacy format) - emit a warning
-            logger.warning(
-                f"start_worker: server_id '{server_id}' is not in composite_key format. "
-                f"Using get_by_id() which may return wrong server if IDs conflict."
-            )
-            server = self.servers_repo.get_by_id(server_id)
-
+        server = self.servers_repo.get_by_composite_key(server_id)
         if not server:
             raise ValueError(f"Server {server_id} not found")
 
         if not server.enabled:
             raise ValueError(f"Server {server_id} is disabled")
 
-        # IMPORTANT: use the composite key to identify the worker
-        composite_key = self._get_server_key(server)
+        # A legacy provider:id can resolve to the same worker as alias:id.
+        composite_key = server.composite_key
+        if composite_key in self.workers:
+            logger.warning(f"Worker for {composite_key} already running")
+            return
 
         # Create a PER-WORKER stop_event for this worker.
         # This prevents stop_worker() on one worker from stopping ALL workers.
@@ -316,7 +284,7 @@ class PingManager:
         Stop the worker for a specific server.
 
         Args:
-            server_id: Server ID or composite key in the format "provider:server_id".
+            server_id: Composite key in the format "provider_alias:server_id".
             timeout: Maximum time to wait for termination (seconds).
         """
         # Try to look up the worker by key.
@@ -336,7 +304,7 @@ class PingManager:
             server = self.servers_repo.get_by_composite_key(server_id)
 
             if server:
-                composite_key = self._get_server_key(server)
+                composite_key = server.composite_key
                 worker_info = self.workers.get(composite_key)
                 # Switch server_id to the composite key for the rest of the method
                 server_id = composite_key
@@ -643,8 +611,7 @@ class PingManager:
         - Monitoring needs to be resumed for an existing enabled server
 
         Args:
-            server_id: Server ID or, preferably, composite key in the format
-                "provider:server_id".
+            server_id: Composite key in the format "provider_alias:server_id".
 
         Raises:
             Exception: Re-raised if start_worker fails.
@@ -665,8 +632,7 @@ class PingManager:
         - A provider reports a server as unmonitorable (enabled=False)
 
         Args:
-            server_id: Server ID or, preferably, composite key in the format
-                "provider:server_id".
+            server_id: Composite key in the format "provider_alias:server_id".
 
         Raises:
             Exception: Re-raised if stop_worker fails.

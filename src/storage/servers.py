@@ -2,38 +2,32 @@
 
 import logging
 import threading
-from datetime import datetime, timedelta
+import time
 from pathlib import Path
 
-from ..models import Server, ServerStatus, ProviderType
+from ..models import Server
 from .base import BaseRepository
 
 logger = logging.getLogger(__name__)
 
 
-class CachedData:
-    """Container for cached data with a TTL."""
+class _ServerSnapshot:
+    """A single TTL for the fleet and both its exact and legacy lookup indexes."""
 
-    def __init__(self, data: list[Server], ttl_seconds: float = 30.0):
-        """
-        Initialize the cache with data.
-
-        Args:
-            data: List of servers to cache
-            ttl_seconds: Cache lifetime in seconds
-        """
-        self.data = data
-        self.created_at = datetime.now()
-        self.ttl = timedelta(seconds=ttl_seconds)
+    def __init__(self, servers: list[Server], ttl_seconds: float):
+        self.servers = servers
+        self.expires_at = time.monotonic() + ttl_seconds
+        self.by_key = {server.composite_key: server for server in servers}
+        self.by_legacy_key: dict[str, Server | None] = {}
+        for server in servers:
+            key = f"{server.provider.value}:{server.id}"
+            # Old buttons name only the provider type. They must never silently
+            # select the first of several accounts sharing the same server ID.
+            self.by_legacy_key[key] = None if key in self.by_legacy_key else server
 
     def is_valid(self) -> bool:
-        """
-        Check whether the cache is still valid.
-
-        Returns:
-            bool: True if the cache has not yet expired
-        """
-        return datetime.now() - self.created_at < self.ttl
+        """Return whether this snapshot is still fresh."""
+        return time.monotonic() < self.expires_at
 
 
 class ServersRepository(BaseRepository[Server]):
@@ -56,7 +50,7 @@ class ServersRepository(BaseRepository[Server]):
             file_path: Path to servers.json
         """
         super().__init__(file_path)
-        self._cache: CachedData | None = None
+        self._cache: _ServerSnapshot | None = None
         self._cache_lock = threading.Lock()
 
     def _invalidate_cache(self) -> None:
@@ -72,154 +66,36 @@ class ServersRepository(BaseRepository[Server]):
         """
         return []
 
-    def get_all(self) -> list[Server]:
-        """
-        Get all servers using the TTL cache.
-
-        The cache lives for CACHE_TTL_SECONDS seconds, after which it is refreshed.
-        On any change (add, update, remove) the cache is invalidated.
-
-        Returns:
-            list[Server]: List of all servers
-        """
+    def _snapshot(self) -> _ServerSnapshot:
+        """Build the indexes once per refresh, under the same lock as invalidation."""
         with self._cache_lock:
-            # Check whether the cache is valid
-            if self._cache is not None and self._cache.is_valid():
-                return list(self._cache.data)  # Shallow copy for thread-safety
+            if self._cache is None or not self._cache.is_valid():
+                servers = [Server(**item) for item in self.load_all()]
+                self._cache = _ServerSnapshot(servers, self.CACHE_TTL_SECONDS)
+            return self._cache
 
-            # Cache is invalid - load the data
-            data = self.load_all()
-            servers = [Server(**item) for item in data]
-
-            # Store in the cache
-            self._cache = CachedData(servers, self.CACHE_TTL_SECONDS)
-
-            return list(servers)  # Shallow copy for thread-safety
-
-    def get_by_id(self, server_id: str, provider: ProviderType | None = None) -> Server | None:
-        """
-        Get a server by ID.
-
-        IMPORTANT: If provider is specified, the lookup uses the composite key (provider, id).
-        This prevents conflicts when servers from different providers share the same ID.
-
-        Args:
-            server_id: Server ID
-            provider: Provider type (optional, for an exact lookup)
-
-        Returns:
-            Server | None: The server, or None if not found
-        """
-        servers = self.get_all()
-
-        # If provider is specified, look up by the composite key
-        if provider is not None:
-            for server in servers:
-                if server.id == server_id and server.provider == provider:
-                    return server
-            return None
-
-        # If provider is not specified, look up by ID only
-        # WARNING: May return the wrong server if there is an ID conflict!
-        matching_servers = [s for s in servers if s.id == server_id]
-
-        if len(matching_servers) > 1:
-            logger.warning(
-                f"Found {len(matching_servers)} servers with ID '{server_id}' "
-                f"from different providers. Returning first match. "
-                f"Consider specifying provider parameter to avoid ambiguity."
-            )
-
-        return matching_servers[0] if matching_servers else None
+    def get_all(self) -> list[Server]:
+        """Return a mutable fleet for rendering without modifying the cached records."""
+        return [server.model_copy() for server in self._snapshot().servers]
 
     def get_by_composite_key(self, composite_key: str) -> Server | None:
+        """Resolve an exact alias:id, or an unambiguous legacy provider:id.
+
+        Only the first colon separates the alias. AWS server IDs include a region
+        and can contain further colons. A real record without an explicit alias
+        takes precedence over any legacy fallback.
         """
-        Get a server by its composite key.
-
-        The composite key has the format:
-        - New: "provider_alias:server_id" (e.g. "hetzner_prod:abc-123")
-        - Legacy: "provider:server_id" (e.g. "vultr:abc-123")
-
-        The method first tries to find the server by provider_alias, then by provider.value.
-
-        Args:
-            composite_key: Composite key
-
-        Returns:
-            Server | None: The server, or None if not found or the key format is invalid
-        """
-        try:
-            # Split the composite key into prefix and server_id
-            parts = composite_key.split(":", 1)
-            if len(parts) != 2:
-                logger.error(
-                    f"Invalid composite key format: '{composite_key}'. "
-                    f"Expected format: 'provider_alias:server_id' or 'provider:server_id'"
-                )
-                return None
-
-            prefix, server_id = parts
-
-            # First try to find the server by provider_alias
-            server = self.get_by_provider_alias_and_id(prefix, server_id)
-            if server:
-                return server
-
-            # Fallback: try treating the prefix as provider.value (legacy format)
-            try:
-                provider = ProviderType(prefix.lower())
-                return self.get_by_id(server_id, provider)
-            except ValueError:
-                # This is NOT an error - the server simply is not found (neither by alias
-                # nor by the legacy format). For example, when checking for existence
-                # before adding a new server.
-                return None
-
-        except (ValueError, AttributeError) as e:
-            logger.error(f"Error parsing composite key '{composite_key}': {e}", exc_info=True)
+        if not isinstance(composite_key, str):
+            return None
+        prefix, _, server_id = composite_key.partition(":")
+        if not prefix or not server_id:
             return None
 
-    def get_by_provider_alias(self, provider_alias: str) -> list[Server]:
-        """
-        Get servers by provider alias.
-
-        Args:
-            provider_alias: Provider alias (e.g. "hetzner_prod")
-
-        Returns:
-            list[Server]: List of the provider's servers
-        """
-        servers = self.get_all()
-        return [s for s in servers if s.provider_alias == provider_alias]
-
-    def get_by_provider_alias_and_id(
-        self, provider_alias: str, server_id: str
-    ) -> Server | None:
-        """
-        Get a server by provider alias and server ID.
-
-        Args:
-            provider_alias: Provider alias (e.g. "hetzner_prod")
-            server_id: Server ID
-
-        Returns:
-            Server | None: The server, or None if not found
-        """
-        servers = self.get_all()
-        for server in servers:
-            if server.provider_alias == provider_alias and server.id == server_id:
-                return server
-        return None
-
-    def get_enabled(self) -> list[Server]:
-        """
-        Get servers that have monitoring enabled.
-
-        Returns:
-            list[Server]: List of servers with enabled=True
-        """
-        servers = self.get_all()
-        return [s for s in servers if s.enabled]
+        snapshot = self._snapshot()
+        server = snapshot.by_key.get(composite_key)
+        if server is None:
+            server = snapshot.by_legacy_key.get(f"{prefix.lower()}:{server_id}")
+        return server.model_copy() if server is not None else None
 
     def add_server(self, server: Server) -> Server:
         """
@@ -239,8 +115,7 @@ class ServersRepository(BaseRepository[Server]):
             ValueError: If a server with the same composite_key already exists
         """
         # Check by composite_key (accounts for provider_alias)
-        existing = self.get_by_composite_key(server.composite_key)
-        if existing:
+        if server.composite_key in self._snapshot().by_key:
             raise ValueError(
                 f"Server with composite_key {server.composite_key} already exists"
             )
@@ -286,51 +161,9 @@ class ServersRepository(BaseRepository[Server]):
         self._save_servers(servers)
         return server
 
-    def remove_server(self, server_id: str, provider: ProviderType | None = None) -> bool:
-        """
-        Remove a server by ID.
-
-        IMPORTANT: If provider is specified, removal uses the composite key (provider, id).
-        This prevents accidental removal of other providers' servers with the same ID.
-
-        Args:
-            server_id: Server ID
-            provider: Provider type (RECOMMENDED to avoid ambiguity)
-
-        Returns:
-            bool: True if the server was removed, False if not found
-        """
-        servers = self.get_all()
-        initial_count = len(servers)
-
-        if provider is not None:
-            # Remove by the composite key (provider, id)
-            servers = [s for s in servers if not (s.id == server_id and s.provider == provider)]
-        else:
-            # Remove all servers with this ID (legacy behavior)
-            matching = [s for s in servers if s.id == server_id]
-            if len(matching) > 1:
-                logger.warning(
-                    f"Found {len(matching)} servers with ID '{server_id}' from different providers. "
-                    f"All will be removed. Consider specifying provider parameter."
-                )
-            servers = [s for s in servers if s.id != server_id]
-
-        removed_count = initial_count - len(servers)
-        if removed_count == 0:
-            logger.warning(f"Attempt to remove a nonexistent server: {server_id}")
-            return False
-
-        self._save_servers(servers)
-        return True
-
     def remove_server_by_composite_key(self, composite_key: str) -> bool:
         """
         Remove a server by composite_key (provider_alias:server_id).
-
-        IMPORTANT: This method guarantees exact removal of a specific server,
-        unlike remove_server(), which may remove several servers with the same ID
-        from different accounts.
 
         Args:
             composite_key: Server composite key (e.g. "hetzner_prod:12345")
@@ -348,36 +181,6 @@ class ServersRepository(BaseRepository[Server]):
 
         self._save_servers(servers)
         return True
-
-    def update_status(
-        self, server_id: str, status: ServerStatus, provider: ProviderType | None = None
-    ) -> Server | None:
-        """
-        Update a server's status.
-
-        Args:
-            server_id: Server ID
-            status: New status
-            provider: Provider type (recommended to avoid ambiguity)
-
-        Returns:
-            Server | None: The updated server, or None if not found
-        """
-        from datetime import datetime
-
-        server = self.get_by_id(server_id, provider)
-        if not server:
-            logger.warning(f"Attempt to update the status of a nonexistent server: {server_id}")
-            return None
-
-        server.status = status
-
-        # Update last_seen if the server is online
-        if status == ServerStatus.ONLINE:
-            server.last_seen = datetime.now()
-
-        self.update_server(server)
-        return server
 
     def bulk_update_from_api(self, api_servers: list[Server]) -> dict:
         """
