@@ -1143,13 +1143,22 @@ class SqliteStatisticsRepository:
                     SELECT d.server_id, d.provider_alias,
                            EXISTS (SELECT 1 FROM hourly_stats p
                                    WHERE p.server_id=d.server_id AND p.provider_type=d.provider_alias
-                                     AND p.updated_at >= ?)
+                                     AND p.updated_at >= :cutoff)
                         OR EXISTS (SELECT 1 FROM check_hourly_stats c
                                    WHERE c.server_id=d.server_id AND c.provider_alias=d.provider_alias
-                                     AND c.updated_at >= ?) AS recent_activity
-                    FROM deleted_servers d WHERE d.deleted_at < ?
+                                     AND c.updated_at >= :cutoff)
+                        OR EXISTS (SELECT 1 FROM ping_errors pe
+                                   WHERE pe.server_id=d.server_id AND pe.provider_type=d.provider_alias
+                                     AND pe.timestamp >= :cutoff)
+                        OR EXISTS (SELECT 1 FROM check_errors ce
+                                   WHERE ce.server_id=d.server_id AND ce.provider_alias=d.provider_alias
+                                     AND ce.timestamp >= :cutoff)
+                        OR EXISTS (SELECT 1 FROM check_ssl_state ssl
+                                   WHERE ssl.server_id=d.server_id AND ssl.provider_alias=d.provider_alias
+                                     AND ssl.checked_at >= :cutoff) AS recent_activity
+                    FROM deleted_servers d WHERE d.deleted_at < :cutoff
                     """,
-                    (cutoff_ts, cutoff_ts, cutoff_ts),
+                    {"cutoff": cutoff_ts},
                 ).fetchall()
 
                 purged = 0
@@ -1163,7 +1172,7 @@ class SqliteStatisticsRepository:
                         continue
                     # A rollback followed by a restart can leave an old tombstone
                     # for a server monitored again during the grace period.
-                    if row["recent_activity"] and self._deleted_grace_seconds:
+                    if row["recent_activity"]:
                         conn.execute(
                             "UPDATE deleted_servers SET deleted_at=? "
                             "WHERE server_id=? AND provider_alias=?",
