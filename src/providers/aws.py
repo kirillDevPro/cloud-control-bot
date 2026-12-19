@@ -124,6 +124,7 @@ class AWSProvider(BaseProvider, RetryMixin):
         self._known_lightsail_regions: set[str] = set()
         self._saved_regions: set[str] = set()
         self._services: dict[str, str | None] | None = None
+        self._legacy_services: dict[str, str | None] = {}
         self._saved_server: Callable[[str], Server | None] | None = None
 
         # Semaphore limiting the number of concurrent requests
@@ -146,6 +147,7 @@ class AWSProvider(BaseProvider, RetryMixin):
         """Restore region coverage and retain a lookup for unconfirmed removals."""
         self._saved_server = lookup
         self._services = {}
+        self._legacy_services.clear()
         for server in servers:
             if server.provider != ProviderType.AWS or server.effective_alias != self.alias:
                 continue
@@ -158,8 +160,11 @@ class AWSProvider(BaseProvider, RetryMixin):
             # Only the legacy Lightsail parser populated hardware fields, even
             # for zero RAM. Use this clue to probe the region, never to issue a
             # power command for an ambiguous i-* name.
-            if service == "lightsail" or (service is None and server.ram_mb is not None):
+            legacy_lightsail = service is None and server.ram_mb is not None
+            if service == "lightsail" or legacy_lightsail:
                 self._known_lightsail_regions.add(server.region)
+            if server.aws_service is None:
+                self._legacy_services[server.id] = "lightsail" if legacy_lightsail else service
             self._services[server.id] = service
 
     def _service_for(self, server_id: str) -> str | None:
@@ -694,6 +699,10 @@ class AWSProvider(BaseProvider, RetryMixin):
             services: dict[str, str | None] = {s.id: s.aws_service for s in servers}
             if len(services) != len(servers):
                 raise AWSAPIError("Duplicate AWS server identity in inventory")
+            # Keep conflict detection separate from power authorization. A failed
+            # JSON upgrade can leave a legacy row without its newly observed
+            # service even after an intervening empty/partial inventory.
+            legacy = self._legacy_services.copy()
             for server in servers:
                 # The sync guards can retain a record after an empty or short
                 # response. Only the repository knows whether removal landed.
@@ -701,8 +710,14 @@ class AWSProvider(BaseProvider, RetryMixin):
                 if self._saved_server is not None:
                     saved = self._saved_server(server.composite_key)
                     previous = saved.aws_service if saved else None
+                    if saved is not None and previous is None:
+                        previous = legacy.get(server.id)
+                        legacy[server.id] = server.aws_service
+                    else:
+                        legacy.pop(server.id, None)
                 if previous is not None and previous != server.aws_service:
                     raise AWSAPIError("AWS server identity changed service during sync")
+            self._legacy_services = legacy
             self._services = services
             return servers
         except AWSAPIError:
