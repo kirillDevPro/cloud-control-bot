@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -71,6 +72,10 @@ MAX_CONSECUTIVE_CYCLE_FAILURES = 5
 # Hard cap on the DB-write retry buffer so a sustained DB outage cannot grow it without bound
 # and exhaust the process (mirrors the ping processor's emergency batch cap).
 MAX_PENDING_RESULTS = 5000
+
+# Only worker threads take this lock. Serialize the final eligibility check and
+# the batch write with history deletion, including an already running flush.
+_history_lock = threading.Lock()
 
 # --- Per-check state (module-level; single-process, main-process only) ---
 
@@ -129,7 +134,21 @@ def mark_check_dirty(composite_key: str, check_id: str) -> None:
     key = (composite_key, check_id)
     _next_run_at[key] = 0.0  # < any monotonic value -> due next cycle
     _last_notified_check_status.pop(key, None)
+    for direction in ("down", "up"):
+        _last_check_notification_time.pop((composite_key, check_id, direction), None)
     reset_ssl_alert_for(composite_key, check_id)
+
+
+def forget_check(composite_key: str, check_id: str) -> None:
+    """Invalidate a deleted check, including any outstanding notification."""
+    mark_check_dirty(composite_key, check_id)
+    _next_run_at.pop((composite_key, check_id), None)
+
+
+def delete_check_history(stats_repo, server: Server, check_id: str) -> bool:
+    """Delete after any in-flight batch finishes. Call from a worker thread."""
+    with _history_lock:
+        return stats_repo.delete_check_state(server.id, server.effective_alias, check_id)
 
 
 def _drop_state_where(should_drop: Callable[[tuple], bool]) -> None:
@@ -271,6 +290,26 @@ async def _run_one_check(
     return await check_ssl_expiry(
         server.ip, check.effective_port, warn_days=warn_days, timeout=http_timeout
     )
+
+
+def _flush_current(
+    stats_repo,
+    pending: list[ServiceCheckResult],
+    checks_getter: Callable[[], dict[str, list[CheckDefinition]]],
+    servers_repo,
+) -> list[ServiceCheckResult]:
+    """Discard obsolete retries before writing, in the same critical section as deletion."""
+    with _history_lock:
+        servers = {s.composite_key for s in servers_repo.get_all()}
+        live = {
+            (key, c.check_id)
+            for key, checks in checks_getter().items() if key in servers
+            for c in checks
+        }
+        active = [
+            r for r in pending if (f"{r.provider_alias}:{r.server_id}", r.check_id) in live
+        ]
+        return _flush_pending(stats_repo, active)
 
 
 def _flush_pending(stats_repo, pending: list[ServiceCheckResult]) -> list[ServiceCheckResult]:
@@ -438,6 +477,10 @@ async def _run_cycle(
     """
     now = time.monotonic()
     config = checks_getter()
+    if not config:
+        _prune_stale_state(set())
+        pending.clear()
+        return pending
     servers = {s.composite_key: s for s in servers_repo.get_all()}
     live_keys = {(ck, c.check_id) for ck, checks in config.items() for c in checks}
 
@@ -464,6 +507,10 @@ async def _run_cycle(
                 due.append((server, check))
 
     # Run due checks concurrently, beating the heartbeat after each completes.
+    if not due and not pending:
+        _prune_stale_state(live_keys)
+        return pending
+
     async def run(server: Server, check: CheckDefinition):
         """Run one due check under the semaphore and convert unexpected errors to outcomes.
 
@@ -505,8 +552,8 @@ async def _run_cycle(
     # late write would resurrect either. Server removal deliberately PRESERVES check config,
     # so liveness is checked too.
     fresh = checks_getter()
-    fresh_enabled_keys = {
-        (ck, c.check_id) for ck, checks in fresh.items() for c in checks if c.enabled
+    fresh_checks = {
+        (ck, c.check_id): c for ck, checks in fresh.items() for c in checks if c.enabled
     }
     fresh_servers = {s.composite_key: s for s in servers_repo.get_all()}
 
@@ -528,7 +575,8 @@ async def _run_cycle(
             # (up to the SSL interval), then drop the stale-IP result.
             _next_run_at[(server.composite_key, check.check_id)] = 0.0
             continue
-        if (server.composite_key, check.check_id) not in fresh_enabled_keys:
+        key = (server.composite_key, check.check_id)
+        if fresh_checks.get(key) != check or not _next_run_at.get(key):
             continue
         results.append((server, check, outcome))
 
@@ -548,17 +596,31 @@ async def _run_cycle(
             )
         )
     if pending:
-        pending = await asyncio.to_thread(_flush_pending, stats_repo, pending)
+        # The caller owns this list. Clear committed rows even if a later
+        # notification raises before the cycle returns.
+        pending[:] = await asyncio.to_thread(
+            _flush_current, stats_repo, pending, checks_getter, servers_repo
+        )
+        if results:
+            enabled = {
+                (ck, c.check_id): c for ck, checks in checks_getter().items()
+                for c in checks if c.enabled
+            }
+            addresses = {s.composite_key: s.ip for s in servers_repo.get_all()}
+            results = [
+                (s, c, outcome) for s, c, outcome in results
+                if enabled.get((s.composite_key, c.check_id)) == c
+                and addresses.get(s.composite_key) == s.ip
+                and _next_run_at.get((s.composite_key, c.check_id))
+            ]
 
     # Alerts, sent SEQUENTIALLY after the concurrent run (heartbeating between sends so a long
     # alert sequence cannot look like a stall).
     await _process_alerts(bot, admin_ids, results, heartbeat)
 
-    # Prune against a snapshot taken RIGHT HERE (no await since), unioned with the cycle-top
-    # keys: a check added during this cycle's flush/alert awaits keeps its mark_check_dirty
-    # "run now" schedule, and a check removed mid-cycle is cleaned once it is in neither.
+    # Include newly added checks and remove state for checks deleted mid-cycle.
     final_keys = {(ck, c.check_id) for ck, checks in checks_getter().items() for c in checks}
-    _prune_stale_state(live_keys | final_keys)
+    _prune_stale_state(final_keys)
     return pending
 
 
@@ -634,23 +696,27 @@ async def _process_alerts(
 
     for server, check, outcome in up_events:
         key = (server.composite_key, check.check_id)
+        if not _next_run_at.get(key):
+            continue
         delivered = await send_check_up_notification(
             bot, admin_ids, server.name, _describe_check(check, server)
         )
         heartbeat()
-        if delivered:
+        if delivered and _next_run_at.get(key):
             _last_notified_check_status[key] = "ok"
             _last_check_notification_time[(key[0], key[1], "up")] = now_wall
 
     for server, check, outcome in ssl_events:
         key = (server.composite_key, check.check_id)
+        if not _next_run_at.get(key):
+            continue
         invalid = outcome.status == CheckStatus.CERT_INVALID
         delivered = await send_ssl_expiry_notification(
             bot, admin_ids, server.name, _describe_check(check, server),
             days_left=outcome.days_until_expiry, invalid=invalid, detail=outcome.error,
         )
         heartbeat()
-        if delivered:
+        if delivered and _next_run_at.get(key):
             _last_ssl_alert_at[key] = now_wall
 
 
@@ -685,16 +751,20 @@ async def _send_down_events(
         if delivered:
             for server, check, _ in down_events:
                 key = (server.composite_key, check.check_id)
+                if not _next_run_at.get(key):
+                    continue
                 _last_notified_check_status[key] = "failed"
                 _last_check_notification_time[(key[0], key[1], "down")] = now_wall
         return
 
     for server, check, outcome in down_events:
         key = (server.composite_key, check.check_id)
+        if not _next_run_at.get(key):
+            continue
         delivered = await send_check_down_notification(
             bot, admin_ids, server.name, _describe_check(check, server), outcome.error
         )
         heartbeat()
-        if delivered:
+        if delivered and _next_run_at.get(key):
             _last_notified_check_status[key] = "failed"
             _last_check_notification_time[(key[0], key[1], "down")] = now_wall

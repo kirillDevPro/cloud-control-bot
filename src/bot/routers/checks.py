@@ -17,7 +17,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
-from ...background_tasks.service_checks import mark_check_dirty
+from ...background_tasks.service_checks import delete_check_history, forget_check, mark_check_dirty
 from ...models import Server
 from ...models.service_check import CheckDefinition, CheckType
 from ...providers.manager import ProviderManager
@@ -154,8 +154,8 @@ async def callback_checks_list(
     server = await resolve_server(callback, servers_repo, "chk_list_")
     if not server:
         return
-    await _show_checks_list(callback, server, shared_state)
     await callback.answer()
+    await _show_checks_list(callback, server, shared_state)
 
 
 @checks_router.callback_query(F.data.startswith("chk_back_"))
@@ -322,8 +322,7 @@ async def callback_check_show(callback: CallbackQuery, servers_repo: ServersRepo
     if not server_key or not check_id:
         await callback.answer(_("common.invalid_data_format"))
         return
-    if await _render_detail(callback, servers_repo, stats_repo, server_key, check_id):
-        await callback.answer()
+    await _render_detail(callback, servers_repo, stats_repo, server_key, check_id)
 
 
 async def _render_detail(
@@ -332,7 +331,9 @@ async def _render_detail(
     stats_repo: SqliteStatisticsRepository,
     server_key: str,
     check_id: str,
-) -> bool:
+    *,
+    persisted: bool = True,
+) -> None:
     """Render a check's detail screen in place.
 
     Args:
@@ -341,15 +342,17 @@ async def _render_detail(
         stats_repo: Statistics repository (stats + SSL state).
         server_key: The server's composite key.
         check_id: The check to render.
-
-    Returns:
-        bool: True if rendered; False if the server/check was gone (caller already answered).
+        persisted: Whether a preceding change was saved.
     """
     server = servers_repo.get_by_composite_key(server_key)
     check = _find_check(server_key, check_id)
     if not server or not check:
         await callback.answer(_("checks.not_found"))
-        return False
+        return
+    if persisted:
+        await callback.answer()
+    else:
+        await callback.answer(_("checks.not_saved"), show_alert=True)
     all_stats = await asyncio.to_thread(
         stats_repo.get_check_statistics, server.id, server.effective_alias, 24
     )
@@ -366,7 +369,6 @@ async def _render_detail(
         format_check_detail(server, check, stats, ssl_state),
         get_check_detail_keyboard(server_key, check_id, check.enabled),
     )
-    return True
 
 
 @checks_router.callback_query(F.data.startswith("chk_tog_"))
@@ -387,6 +389,10 @@ async def callback_check_toggle(callback: CallbackQuery, servers_repo: ServersRe
     if not server_key or not check_id:
         await callback.answer(_("common.invalid_data_format"))
         return
+    server = servers_repo.get_by_composite_key(server_key)
+    if not server or server.composite_key != server_key:
+        await callback.answer(_("common.server_not_found"))
+        return
     check = _find_check(server_key, check_id)
     if not check:
         await callback.answer(_("checks.not_found"))
@@ -396,11 +402,9 @@ async def callback_check_toggle(callback: CallbackQuery, servers_repo: ServersRe
     )
     # A re-enabled check should run and be re-evaluated promptly.
     mark_check_dirty(server_key, check_id)
-    await _render_detail(callback, servers_repo, stats_repo, server_key, check_id)
-    if persisted:
-        await callback.answer()
-    else:
-        await callback.answer(_("checks.not_saved"), show_alert=True)
+    await _render_detail(
+        callback, servers_repo, stats_repo, server_key, check_id, persisted=persisted
+    )
 
 
 @checks_router.callback_query(F.data.startswith("chk_delyes_"))
@@ -427,36 +431,22 @@ async def callback_check_delete_confirmed(
         await callback.answer(_("common.invalid_data_format"))
         return
     server = servers_repo.get_by_composite_key(server_key)
-    persisted = await asyncio.to_thread(delete_check, server_key, check_id)
-    if server and persisted:
-        # Drop the check's stored history/errors/SSL state ONLY after the config delete
-        # durably persisted — otherwise a failed config write would restore the check on
-        # restart with its history already erased. The task's in-memory alert and schedule
-        # state self-heals next cycle (it prunes keys not in the live config).
-        await _delete_check_state(stats_repo, server.id, server.effective_alias, check_id)
-    if not server:
+    if not server or server.composite_key != server_key:
         await callback.answer(_("common.server_not_found"))
         return
-    await _show_checks_list(callback, server, shared_state)
+    persisted = await asyncio.to_thread(delete_check, server_key, check_id)
+    if persisted:
+        # Never erase history if the config change was not durable.
+        forget_check(server_key, check_id)
+        if not await asyncio.to_thread(delete_check_history, stats_repo, server, check_id):
+            logger.error("Failed to remove check history for %s / %s", server_key, check_id)
+
+    server = servers_repo.get_by_composite_key(server_key)
+    if not server or server.composite_key != server_key:
+        await callback.answer(_("common.server_not_found"))
+        return
     await callback.answer(_("checks.deleted") if persisted else _("checks.not_saved"))
-
-
-async def _delete_check_state(
-    stats_repo: SqliteStatisticsRepository, server_id: str, provider_alias: str, check_id: str
-) -> None:
-    """Delete a check's stored DB state off the event loop.
-
-    Args:
-        stats_repo: Statistics repository.
-        server_id: Server ID.
-        provider_alias: Provider alias.
-        check_id: Check ID.
-
-    Returns:
-        None.
-    """
-
-    await asyncio.to_thread(stats_repo.delete_check_state, server_id, provider_alias, check_id)
+    await _show_checks_list(callback, server, shared_state)
 
 
 @checks_router.callback_query(F.data.startswith("chk_del_"))
