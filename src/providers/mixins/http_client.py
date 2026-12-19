@@ -3,11 +3,14 @@
 Provides a singleton httpx.AsyncClient for providers.
 """
 
+import logging
 from typing import Any
 
 import httpx
 
 from ...exceptions import PowerActionUnconfirmed
+
+logger = logging.getLogger(__name__)
 
 
 class HttpClientMixin:
@@ -92,11 +95,13 @@ class HttpClientMixin:
         try:
             response = await client.post(url)
             if 400 <= response.status_code < 500 and response.status_code != 408:
+                logger.warning("Power action rejected: HTTP %s on %s", response.status_code, url)
                 return False
             response.raise_for_status()
             if expect_action:
                 status = response.json()["action"]["status"]
                 if status == "error":
+                    logger.warning("Power action failed on %s", url)
                     return False
                 if status not in ("running", "success"):
                     raise ValueError("Invalid action status")

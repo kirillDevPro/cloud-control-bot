@@ -146,6 +146,8 @@ async def _execute_power_action(
     finally:
         finish_power_action(key, reservation, keep_cooldown)
 
+    if not reservation.is_current(key):
+        return
     apply_server_status(server, shared_state)
     text = format_operation_result(action, server.get_display_name(), success, error)
     await safe_edit_message(callback, text)

@@ -490,7 +490,7 @@ class AWSProvider(BaseProvider, RetryMixin):
             logger.error("[FAIL] System time is not synchronized with AWS", exc_info=True)
             return AWSAuthenticationError("System time is not synchronized with AWS servers")
         if error_code in AWS_THROTTLING_CODES:
-            logger.error(f"[FAIL] AWS throttling after {MAX_RETRIES} attempts", exc_info=True)
+            logger.error("[FAIL] AWS request throttled", exc_info=True)
             return AWSThrottlingError(retry_after=int(MAX_DELAY), response_body=str(error))
         if status_code and status_code >= 500:
             logger.error(f"[FAIL] AWS server error (HTTP {status_code})", exc_info=True)
@@ -950,10 +950,20 @@ class AWSProvider(BaseProvider, RetryMixin):
             else:
                 logger.warning("Unsupported or unresolved AWS action %s on %s", operation_name, server_id)
                 return False
-            await self._retry_with_backoff(
+            response = await self._retry_with_backoff(
                 lambda: asyncio.to_thread(operation, client, instance_id),
                 config=RetryConfig(max_retries=1),
             )
+            if service == "lightsail":
+                operations = response.get("operations")
+                if not isinstance(operations, list) or not operations:
+                    raise ValueError("Missing Lightsail operation results")
+                statuses = {item.get("status") for item in operations}
+                if statuses == {"Failed"}:
+                    logger.error("[FAIL] Lightsail rejected %s for %s", operation_name, server_id)
+                    return False
+                if not statuses <= {"NotStarted", "Started", "Completed", "Succeeded"}:
+                    raise ValueError("Inconsistent Lightsail operation results")
             logger.info("[OK] AWS %s %s on %s", service, operation_name, server_id)
             return True
         except (
@@ -963,6 +973,12 @@ class AWSProvider(BaseProvider, RetryMixin):
             logger.error(f"[FAIL] AWS {service} {operation_name} on {server_id}: {e}")
             return False
         except Exception as e:
+            if service == "lightsail" and isinstance(e, AWSAPIError) and e.error_code in {
+                "InvalidInputException", "UnauthenticatedException", "OperationFailureException",
+                "RegionSetupInProgressException", "AccountSetupInProgressException",
+            }:
+                logger.error("[FAIL] Lightsail rejected %s: %s", operation_name, e.error_code)
+                return False
             raise PowerActionUnconfirmed(f"Unconfirmed AWS {operation_name}") from e
 
     async def start_server(self, server_id: str) -> bool:
