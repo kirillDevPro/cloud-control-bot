@@ -335,9 +335,7 @@ class PingManager:
 
         # Clear shared_state (server_id is now guaranteed to be a composite key).
         # Use the Lock to guard against a race with worker processes.
-        with self.shared_state_lock:
-            if server_id in self.shared_state:
-                del self.shared_state[server_id]
+        self._clear_worker_state(server_id)
 
         # An explicitly stopped worker is not abandoned; drop any stale mark.
         self._abandoned.pop(server_id, None)
@@ -386,6 +384,10 @@ class PingManager:
                     f"({self.MAX_RESTART_ATTEMPTS} attempts), giving up"
                 )
                 del self.workers[server_id]
+                try:
+                    worker_info.process.close()
+                except (OSError, ValueError) as exc:
+                    logger.warning("Cannot close abandoned worker %s: %s", server_id, exc)
                 self._mark_abandoned(server_id, now)
                 abandoned.append(server_id)
                 continue
@@ -432,6 +434,14 @@ class PingManager:
 
         return abandoned
 
+    def _clear_worker_state(self, server_id: str) -> None:
+        """A lost Manager must not prevent restart, cleanup or an abandonment alert."""
+        try:
+            with self.shared_state_lock:
+                self.shared_state.pop(server_id, None)
+        except (OSError, EOFError) as exc:
+            logger.warning("Cannot remove worker state for %s: %s", server_id, exc)
+
     def _mark_abandoned(self, server_id: str, when: datetime) -> None:
         """
         Record a worker as abandoned and clear its shared_state entry.
@@ -445,9 +455,7 @@ class PingManager:
             when: Time of abandonment.
         """
         self._abandoned[server_id] = when
-        with self.shared_state_lock:
-            if server_id in self.shared_state:
-                del self.shared_state[server_id]
+        self._clear_worker_state(server_id)
 
     def reconcile_monitoring(self, enabled_servers: list[Server]) -> list[str]:
         """

@@ -709,8 +709,9 @@ async def servers_sync_task(
                 # write for the whole set, before anything below can fail per server.
                 if added_servers:
                     try:
-                        revived = stats_repo.unmark_servers_deleted(
-                            [server.composite_key for server in added_servers]
+                        revived = await asyncio.to_thread(
+                            stats_repo.unmark_servers_deleted,
+                            [server.composite_key for server in added_servers],
                         )
                         if revived:
                             logger.info(
@@ -723,8 +724,11 @@ async def servers_sync_task(
                             exc_info=True,
                         )
 
-                # Process added servers
-                for server in added_servers:
+                # Keep registry mutations on the event loop, but yield between
+                # processes so a large sync cannot monopolize polling and IPC.
+                for index, server in enumerate(added_servers):
+                    if index:
+                        await asyncio.sleep(0)
                     composite_key = server.composite_key
 
                     # Start monitoring only if the server is monitorable. AWS sets
@@ -761,11 +765,13 @@ async def servers_sync_task(
                             exc_info=True,
                         )
 
+                    # A fast, already-completed file operation need not yield.
+                    await asyncio.sleep(0)
                     # Tombstone the statistics instead of deleting them now: the removal may
                     # still turn out to be a provider glitch that the guards did not catch,
                     # and a server that comes back within the grace window keeps its history.
                     try:
-                        stats_repo.mark_server_deleted(composite_key)
+                        await asyncio.to_thread(stats_repo.mark_server_deleted, composite_key)
                     except Exception as e:
                         logger.error(
                             f"Failed to tombstone statistics for {composite_key}: {e}",
@@ -773,7 +779,9 @@ async def servers_sync_task(
                         )
 
                 # Apply address and monitoring eligibility changes.
-                for server, old_ip in ip_changed_servers:
+                for index, (server, old_ip) in enumerate(ip_changed_servers):
+                    if index:
+                        await asyncio.sleep(0)
                     composite_key = server.composite_key
 
                     try:

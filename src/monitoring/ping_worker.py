@@ -229,12 +229,7 @@ def ping_worker_function(
                         worker_logger.warning(
                             f"Queue full, retry {attempt + 1}/{max_queue_retries} in {delay}s"
                         )
-                        # Sleep in 1s steps so a shutdown during backoff is noticed.
-                        for _ in range(delay):
-                            if stop_event.is_set():
-                                break
-                            time.sleep(1)
-                        if stop_event.is_set():
+                        if stop_event.wait(delay):
                             break
                     else:
                         worker_logger.error(
@@ -245,12 +240,9 @@ def ping_worker_function(
                     worker_logger.error(f"Failed to send result to queue: {e}", exc_info=True)
                     break  # Unknown error - do not retry
 
-            # Wait ping_interval seconds, checking stop_event every second.
-            # CRITICAL: frequent stop_event checks enable a fast graceful shutdown.
-            for _ in range(ping_interval):
-                if stop_event.is_set():
-                    break
-                time.sleep(1)
+            # Wake immediately when a sync replaces or removes this worker.
+            if stop_event.wait(ping_interval):
+                break
 
     except Exception as e:
         worker_logger.error(f"Worker crashed with exception: {e}", exc_info=True)
