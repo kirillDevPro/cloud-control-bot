@@ -121,6 +121,7 @@ class AWSProvider(BaseProvider, RetryMixin):
         # Regions to monitor
         self._target_regions: list[str] | None = regions
         self._all_regions_cache: list[str] | None = None
+        self._known_lightsail_regions: set[str] = set()
 
         # Semaphore limiting the number of concurrent requests
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
@@ -229,12 +230,18 @@ class AWSProvider(BaseProvider, RetryMixin):
         supported: set[str] = set()
         for entry in entries:
             name = entry.get("name") if isinstance(entry, dict) else None
-            if not isinstance(name, str) or not name.strip() or name in supported:
+            if (
+                not isinstance(name, str) or not name or any(ch.isspace() for ch in name)
+                or name in supported
+            ):
                 raise AWSAPIError("Invalid Lightsail region list")
             supported.add(name)
         if supported.isdisjoint(regions):
             raise AWSAPIError("No enabled AWS regions in Lightsail region list")
-        return supported
+        # A partial GetRegions response must not make an enabled region disappear.
+        # Keep probing it. If that probe fails, the whole sync is deferred.
+        self._known_lightsail_regions.update(supported.intersection(regions))
+        return self._known_lightsail_regions
 
     async def _get_cached_client(self, cache: dict[str, Any], region: str, service: str) -> Any:
         """
