@@ -9,7 +9,7 @@ from weakref import WeakValueDictionary
 from aiogram.fsm.context import FSMContext
 
 from aiogram.types import CallbackQuery, InaccessibleMessage, InlineKeyboardMarkup, TelegramObject
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramServerError
 
 from .rich import edit_rich
 
@@ -65,11 +65,20 @@ async def answer_navigation(callback, text: str | None = None, *, show_alert: bo
     """An expired button acknowledgement does not prevent a screen refresh."""
     try:
         await callback.answer(text, show_alert=show_alert)
+    except (TelegramNetworkError, TelegramServerError) as exc:
+        logger.warning("Navigation acknowledgement unavailable: %s", exc)
     except TelegramBadRequest as exc:
         error = str(exc).lower()
         if not any(reason in error for reason in ("query is too old", "query id is invalid", "query_id_invalid")):
             raise
         logger.debug("Navigation acknowledgement expired")
+
+
+def mark_menu_replaced() -> None:
+    """A newly sent reply menu supersedes older callbacks from the same picker."""
+    edit = _edit.get()
+    if edit:
+        edit.screen.displayed = max(edit.screen.displayed, edit.order)
 
 
 async def safe_edit_message(

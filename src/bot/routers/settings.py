@@ -41,7 +41,7 @@ from ..utils import (
     safe_edit_message,
     show_screen,
 )
-from ..utils.message_editor import answer_navigation
+from ..utils.message_editor import answer_navigation, mark_menu_replaced
 from ..utils.rich import blocks, stack
 from ...storage.runtime_settings import (
     get_balance_alert_settings,
@@ -285,7 +285,7 @@ async def callback_set_language(callback: CallbackQuery, state: FSMContext | Non
     set_current_language(new_language)
 
     if persisted:
-        await callback.answer(_("settings.language_changed"))
+        await answer_navigation(callback, _("settings.language_changed"))
     else:
         # The disk write failed (logged by the store): the change is in-memory only
         # and will reset on restart. Tell the user instead of claiming success.
@@ -293,7 +293,7 @@ async def callback_set_language(callback: CallbackQuery, state: FSMContext | Non
             "Language preference for user %s applied in-memory only (not persisted)",
             callback.from_user.id,
         )
-        await callback.answer(_("settings.language_not_saved"), show_alert=True)
+        await answer_navigation(callback, _("settings.language_not_saved"), show_alert=True)
 
     # Reply-keyboard labels cannot be edited in place, so a language switch must
     # re-send the main menu. reset_screen_from_callback removes the picker and sends
@@ -302,8 +302,10 @@ async def callback_set_language(callback: CallbackQuery, state: FSMContext | Non
     sent = await reset_screen_from_callback(
         callback, _("settings.menu_updated"), get_main_menu_keyboard()
     )
-    if sent is not None and state is not None:
-        await state.clear()
+    if sent is not None:
+        mark_menu_replaced()
+        if state is not None:
+            await state.clear()
 
 
 @settings_router.callback_query(F.data == "settings_balance")

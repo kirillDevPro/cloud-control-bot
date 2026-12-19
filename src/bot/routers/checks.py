@@ -153,7 +153,7 @@ async def callback_checks_list(
     server = await resolve_server(callback, servers_repo, "chk_list_")
     if not server:
         return
-    await callback.answer()
+    await answer_navigation(callback)
     await _show_checks_list(callback, server, shared_state)
 
 
