@@ -317,13 +317,30 @@ async def callback_open_balance(callback: CallbackQuery, state: FSMContext) -> N
     await state.clear()
     settings = await asyncio.to_thread(get_balance_alert_settings)
     if settings is None:
-        await callback.answer(_("common.settings_unavailable"), show_alert=True)
+        try:
+            await callback.answer(_("common.settings_unavailable"), show_alert=True)
+        finally:
+            # The input state has already been cleared. Leave the prompt too.
+            await safe_edit_message(callback, _menu_text(), get_settings_menu_keyboard())
         return
-    enabled, threshold = settings
-    await callback.answer()
-    await safe_edit_message(
-        callback, _balance_alerts_text(enabled, threshold), get_balance_alerts_keyboard(enabled)
-    )
+    await _answer_and_refresh_balance(callback)
+
+
+async def _answer_and_refresh_balance(
+    callback: CallbackQuery, toast: str | None = None, *, show_alert: bool = False
+) -> None:
+    """Render the latest state even if the answer arrived late or expired."""
+    try:
+        await callback.answer(toast, show_alert=show_alert)
+    finally:
+        # This store has already loaded successfully. Its cache is updated by
+        # concurrent admin actions while Telegram processes the acknowledgement.
+        settings = get_balance_alert_settings()
+        if settings is not None:
+            enabled, threshold = settings
+            await safe_edit_message(
+                callback, _balance_alerts_text(enabled, threshold), get_balance_alerts_keyboard(enabled)
+            )
 
 
 @settings_router.callback_query(F.data.in_({"bal_alerts_on", "bal_alerts_off"}))
@@ -345,15 +362,10 @@ async def callback_toggle_balance_alerts(callback: CallbackQuery) -> None:
     if enable:
         # Re-arm the cooldown so re-enabling warns promptly about a still-low balance.
         reset_low_balance_cooldown()
-    threshold = get_balance_threshold()
-    if persisted:
-        await callback.answer(
-            _("settings.balance_enabled_toast") if enable else _("settings.balance_disabled_toast")
-        )
-    else:
-        await callback.answer(_("settings.balance_not_saved_toast"), show_alert=True)
-    await safe_edit_message(
-        callback, _balance_alerts_text(enable, threshold), get_balance_alerts_keyboard(enable)
+    toast = _("settings.balance_enabled_toast") if enable else _("settings.balance_disabled_toast")
+    await _answer_and_refresh_balance(
+        callback, toast if persisted else _("settings.balance_not_saved_toast"),
+        show_alert=not persisted,
     )
 
 
@@ -385,14 +397,10 @@ async def callback_set_threshold_preset(callback: CallbackQuery) -> None:
         return
     # Changing the threshold (re-)enables alerts; re-arm the cooldown for a prompt warning.
     reset_low_balance_cooldown()
-    # Render/announce the value actually stored (the store may floor it).
-    stored = get_balance_threshold()
-    if persisted:
-        await callback.answer(_("settings.balance_threshold_set_toast", value=stored))
-    else:
-        await callback.answer(_("settings.balance_not_saved_toast"), show_alert=True)
-    await safe_edit_message(
-        callback, _balance_alerts_text(True, stored), get_balance_alerts_keyboard(True)
+    toast = _("settings.balance_threshold_set_toast", value=get_balance_threshold())
+    await _answer_and_refresh_balance(
+        callback, toast if persisted else _("settings.balance_not_saved_toast"),
+        show_alert=not persisted,
     )
 
 

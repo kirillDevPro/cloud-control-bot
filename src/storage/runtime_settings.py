@@ -215,17 +215,6 @@ def get_balance_threshold() -> float:
         return float(_settings.get(_KEY_THRESHOLD, _default_threshold))
 
 
-def are_balance_alerts_enabled() -> bool:
-    """Return whether low-balance alerts are currently enabled.
-
-    Returns:
-        bool: True when readable and enabled (default True).
-    """
-    with _lock:
-        _ensure_loaded()
-        return not _load_failed and bool(_settings.get(_KEY_ALERTS_ENABLED, True))
-
-
 def set_balance_threshold(value: float) -> bool | None:
     """Persist a new low-balance threshold and enable alerts.
 

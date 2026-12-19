@@ -516,14 +516,14 @@ async def _finish(message: Message, state: FSMContext, server_key: str, check: C
     Returns:
         None.
     """
-    if persisted is not None:
-        mark_check_dirty(server_key, check.check_id)
+    if persisted is None:
+        # Keep the last wizard step so the same input can be retried safely.
+        await show_screen(message, _("common.change_rejected"), get_check_input_cancel_keyboard(server_key))
+        return
+    mark_check_dirty(server_key, check.check_id)
     await state.clear()
     checks = get_checks(server_key)
-    if persisted is None:
-        added = _("common.change_rejected")
-    else:
-        added = _("checks.added") if persisted else _("checks.not_saved_notice")
+    added = _("checks.added") if persisted else _("checks.not_saved_notice")
     body = blocks(added, _("checks.list.prompt") if checks else _("checks.list.empty"))
     await show_screen(message, body, get_checks_list_keyboard(server_key, checks))
 
