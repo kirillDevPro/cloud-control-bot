@@ -26,14 +26,13 @@ in-memory dict plus a writer lock serializing disk writes is sufficient.
 
 from __future__ import annotations
 
-import json
 import logging
 import math
-import os
-import tempfile
 import threading
 from pathlib import Path
 from typing import Any
+
+from .json_files import read_settings_object, save_settings_object
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +49,7 @@ _DEFAULT_THRESHOLD_FALLBACK = 10.0
 # way to disable. Every threshold (set, loaded, or seeded) is floored to this.
 _MIN_THRESHOLD = 0.01
 
-# Guards the in-memory cache (brief, no I/O — readers only ever take this lock).
+# Readers take only this lock. An unsuccessful initial load is retried on access.
 _lock = threading.Lock()
 
 # Serializes writers so a slower write cannot land its os.replace after a newer
@@ -73,6 +72,8 @@ _FILE_PATH: Path = Path(__file__).resolve().parents[2] / "data" / "runtime_setti
 
 # Whether the on-disk file has been loaded into the cache yet.
 _loaded: bool = False
+# A read error or a failed backup leaves a file that must not be overwritten.
+_load_failed: bool = False
 
 
 def _sanitize_threshold(value: Any, fallback: float) -> float:
@@ -92,7 +93,7 @@ def _sanitize_threshold(value: Any, fallback: float) -> float:
     """
     try:
         candidate = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         candidate = fallback
     if not math.isfinite(candidate):
         candidate = fallback
@@ -105,19 +106,12 @@ def _read_file() -> dict[str, Any]:
     Returns:
         dict[str, Any]: Mapping with only the recognized, well-typed keys present
             in the file. Returns an empty mapping when the file is missing, empty,
-            or malformed (the file is left untouched for manual inspection).
+            or malformed. Malformed files are backed up before any new writes.
     """
-    if not _FILE_PATH.exists():
-        return {}
-    try:
-        with open(_FILE_PATH, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.error("Failed to read runtime settings from %s: %s", _FILE_PATH, exc)
-        return {}
-
-    if not isinstance(raw, dict):
-        logger.warning("Unexpected runtime-settings format in %s: %s", _FILE_PATH, type(raw))
+    global _load_failed
+    raw = read_settings_object(_FILE_PATH)
+    _load_failed = raw is None
+    if raw is None:
         return {}
 
     result: dict[str, Any] = {}
@@ -125,55 +119,18 @@ def _read_file() -> dict[str, Any]:
     # A non-finite stored value (json parses Infinity/NaN) is skipped, so the seed
     # default applies instead of a poisoned threshold.
     threshold = raw.get(_KEY_THRESHOLD)
-    if (
-        isinstance(threshold, (int, float))
-        and not isinstance(threshold, bool)
-        and math.isfinite(threshold)
-    ):
-        result[_KEY_THRESHOLD] = max(_MIN_THRESHOLD, float(threshold))
+    if type(threshold) in (int, float):
+        try:
+            candidate = float(threshold)
+        except OverflowError:
+            logger.warning("Ignoring oversized threshold in %s", _FILE_PATH)
+        else:
+            if math.isfinite(candidate):
+                result[_KEY_THRESHOLD] = max(_MIN_THRESHOLD, candidate)
     enabled = raw.get(_KEY_ALERTS_ENABLED)
     if isinstance(enabled, bool):
         result[_KEY_ALERTS_ENABLED] = enabled
     return result
-
-
-def _persist(data: dict[str, Any]) -> bool:
-    """Atomically write a settings snapshot to disk.
-
-    Uses a write-to-temp-then-rename pattern (``os.replace`` is atomic on Windows
-    and Unix) so a partial write can never corrupt the live file. Takes an explicit
-    snapshot (captured under ``_lock`` by the caller) and is itself LOCK-FREE, so the
-    potentially slow disk write never blocks concurrent getters.
-
-    Args:
-        data: Snapshot of the settings mapping to write.
-
-    Returns:
-        bool: True if the snapshot was durably written to disk; False if the write
-            failed (the error is logged; the in-memory cache is unaffected here).
-    """
-    temp_path: str | None = None
-    try:
-        _FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        fd, temp_path = tempfile.mkstemp(
-            dir=_FILE_PATH.parent, prefix=f".{_FILE_PATH.stem}_", suffix=".tmp"
-        )
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            # allow_nan=False so a non-finite value can never be written (defense in
-            # depth — the setters already sanitize to finite).
-            json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
-        os.replace(temp_path, _FILE_PATH)
-        temp_path = None
-        return True
-    except (OSError, ValueError) as exc:
-        logger.error("Failed to persist runtime settings to %s: %s", _FILE_PATH, exc)
-        return False
-    finally:
-        if temp_path is not None:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
 
 
 def init_runtime_settings(file_path: Path | None = None, *, default_threshold: float) -> None:
@@ -231,6 +188,8 @@ def _ensure_loaded() -> None:
         )
         _settings = _read_file()
         _loaded = True
+    elif _load_failed:
+        _settings = _read_file()
 
 
 def get_balance_threshold() -> float:
@@ -260,7 +219,7 @@ def set_balance_threshold(value: float) -> bool:
 
     Choosing a threshold implies wanting the alerts, so this also turns alerts ON
     (the explicit off switch is :func:`set_balance_alerts_enabled`). The in-memory
-    cache is always updated (so the change takes effect immediately for the running
+    cache is updated after a successful load (so the change takes effect immediately for the running
     process and the next ``balance_checker`` cycle); the boolean reports only whether
     the durable disk write succeeded.
 
@@ -270,23 +229,25 @@ def set_balance_threshold(value: float) -> bool:
             the minimum threshold floor is applied.
 
     Returns:
-        bool: True if the change was durably persisted to disk; False if only the
-            in-memory cache was updated (the disk write failed and was logged).
+        bool: True if persisted. An unreadable store blocks the update. A failed
+            write after a successful load leaves the change in memory only.
     """
     sanitized = _sanitize_threshold(value, _default_threshold)
     with _write_lock:
         with _lock:
             _ensure_loaded()
+            if _load_failed:
+                return False
             _settings[_KEY_THRESHOLD] = sanitized
             _settings[_KEY_ALERTS_ENABLED] = True
             snapshot = dict(_settings)
-        return _persist(snapshot)
+        return save_settings_object(_FILE_PATH, snapshot)
 
 
 def set_balance_alerts_enabled(enabled: bool) -> bool:
     """Persist the low-balance alert on/off switch.
 
-    The in-memory cache is always updated (so the change takes effect immediately for
+    After a successful load the cache is updated (so the change takes effect immediately for
     the running process and the next ``balance_checker`` cycle); the boolean reports
     only whether the durable disk write succeeded. The current effective threshold is
     materialized into the snapshot too, so the persisted file always carries BOTH
@@ -297,14 +258,16 @@ def set_balance_alerts_enabled(enabled: bool) -> bool:
         enabled: True to send low-balance alerts, False to silence them.
 
     Returns:
-        bool: True if the change was durably persisted to disk; False if only the
-            in-memory cache was updated (the disk write failed and was logged).
+        bool: True if persisted. An unreadable store blocks the update. A failed
+            write after a successful load leaves the change in memory only.
     """
     with _write_lock:
         with _lock:
             _ensure_loaded()
+            if _load_failed:
+                return False
             _settings[_KEY_ALERTS_ENABLED] = bool(enabled)
             # Complete the snapshot so the file carries the threshold too (see docstring).
             _settings.setdefault(_KEY_THRESHOLD, _default_threshold)
             snapshot = dict(_settings)
-        return _persist(snapshot)
+        return save_settings_object(_FILE_PATH, snapshot)

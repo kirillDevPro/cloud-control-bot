@@ -16,12 +16,8 @@ workers, so a single lock guarding the in-memory cache plus a writer lock serial
 disk writes is sufficient. (This is exactly why the whole feature runs in the main
 process — this store would be invisible to a worker process.)
 
-Corruption philosophy — attempt backup-and-PRESERVE, never deliberately reset-to-empty: on
-a malformed file the reader tries to rename the original to a timestamped ``.backup`` before
-returning ``{}``. A successful rename prevents the first subsequent write from replacing the
-corrupt original with an almost-empty snapshot. This is the deliberate departure from the
-language store, whose reset-to-empty-on-corruption is harmless for a per-user preference but
-would silently destroy hand-built check config here.
+When a file is malformed, preserve its original bytes in a unique backup.
+If that fails, prevent all writes until the file can be read or backed up.
 
 A transient ``OSError`` is handled differently from malformed content: the intact file is
 left in place, reads are retried on later accesses, and every mutator refuses both the
@@ -31,12 +27,8 @@ empty cache created by a failed read from replacing the real configuration.
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-import tempfile
 import threading
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,9 +36,11 @@ from pydantic import ValidationError
 
 from ..models.service_check import CheckDefinition
 
+from .json_files import read_settings_object, save_settings_object
+
 logger = logging.getLogger(__name__)
 
-# Guards the in-memory cache (brief, no I/O — readers only ever take this lock).
+# Readers take only this lock. An unsuccessful initial load is retried on access.
 _lock = threading.Lock()
 
 # Serializes writers so a slower write cannot land its os.replace after a newer write's,
@@ -63,11 +57,7 @@ _FILE_PATH: Path = Path(__file__).resolve().parents[2] / "data" / "service_check
 
 # Whether the on-disk file has been loaded into the cache yet.
 _loaded: bool = False
-
-# True when the last read of an EXISTING file failed transiently (an OSError, not corruption):
-# the cache is then empty but the real file is intact, so setters must REFUSE to persist (which
-# would os.replace a near-empty snapshot over every server's checks). Cleared once a read
-# succeeds. Corruption is handled separately by backup-and-preserve, so it does not set this.
+# A read error or a failed backup leaves a file that must not be overwritten.
 _load_failed: bool = False
 
 
@@ -84,30 +74,9 @@ def _read_file() -> dict[str, list[CheckDefinition]]:
             read error returns ``{}``, sets ``_load_failed``, and leaves the original untouched.
     """
     global _load_failed
-    _load_failed = False
-    try:
-        with open(_FILE_PATH, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-    except FileNotFoundError:
-        # No file yet (fresh install) — a normal empty start, NOT a load failure.
-        return {}
-    except OSError as exc:
-        # A transient read error (permission, stat, network FS) is NOT corruption and must not
-        # abort startup. Flag the failed load so setters refuse to persist (a later os.replace
-        # would otherwise overwrite the intact-but-unread file with a near-empty snapshot); the
-        # next access retries the read. Handled inside the try so even the open() itself is
-        # covered.
-        logger.error("Failed to read service checks from %s: %s", _FILE_PATH, exc)
-        _load_failed = True
-        return {}
-    except json.JSONDecodeError as exc:
-        logger.critical("Service-checks file %s is malformed: %s", _FILE_PATH, exc)
-        _backup_corrupt_file()
-        return {}
-
-    if not isinstance(raw, dict):
-        logger.critical("Unexpected service-checks format in %s: %s", _FILE_PATH, type(raw))
-        _backup_corrupt_file()
+    raw = read_settings_object(_FILE_PATH)
+    _load_failed = raw is None
+    if raw is None:
         return {}
 
     result: dict[str, list[CheckDefinition]] = {}
@@ -128,24 +97,6 @@ def _read_file() -> dict[str, list[CheckDefinition]]:
     return result
 
 
-def _backup_corrupt_file() -> None:
-    """Rename the corrupt file to a timestamped ``.backup`` so a later write cannot erase it.
-
-    Renaming moves the original OUT of ``_persist``'s ``os.replace`` target path, which is
-    what makes the preserve real (an almost-empty snapshot would otherwise overwrite it).
-
-    Returns:
-        None.
-    """
-    try:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        backup_path = _FILE_PATH.with_suffix(f".{timestamp}.backup")
-        _FILE_PATH.rename(backup_path)
-        logger.critical("Backed up corrupt service-checks file to %s", backup_path)
-    except OSError as exc:
-        logger.error("Failed to back up corrupt service-checks file %s: %s", _FILE_PATH, exc)
-
-
 def _persist(snapshot: dict[str, list[CheckDefinition]]) -> bool:
     """Atomically write a config snapshot to disk.
 
@@ -164,26 +115,7 @@ def _persist(snapshot: dict[str, list[CheckDefinition]]) -> bool:
         key: [check.model_dump(mode="json") for check in checks]
         for key, checks in snapshot.items()
     }
-    temp_path: str | None = None
-    try:
-        _FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        fd, temp_path = tempfile.mkstemp(
-            dir=_FILE_PATH.parent, prefix=f".{_FILE_PATH.stem}_", suffix=".tmp"
-        )
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(serializable, f, ensure_ascii=False, indent=2)
-        os.replace(temp_path, _FILE_PATH)
-        temp_path = None
-        return True
-    except OSError as exc:
-        logger.error("Failed to persist service checks to %s: %s", _FILE_PATH, exc)
-        return False
-    finally:
-        if temp_path is not None:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
+    return save_settings_object(_FILE_PATH, serializable)
 
 
 def init_service_checks_store(file_path: Path | None = None) -> None:

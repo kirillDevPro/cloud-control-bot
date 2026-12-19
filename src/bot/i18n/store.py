@@ -20,18 +20,16 @@ in-memory dict and the file write is sufficient.
 
 from __future__ import annotations
 
-import json
 import logging
-import os
-import tempfile
 import threading
 from pathlib import Path
 
+from ...storage.json_files import read_settings_object, save_settings_object
 from .translator import DEFAULT_LANGUAGE, normalize_language
 
 logger = logging.getLogger(__name__)
 
-# Guards the in-memory cache (brief, no I/O — readers only ever take this lock).
+# Readers take only this lock. An unsuccessful initial load is retried on access.
 _lock = threading.Lock()
 
 # Serializes writers so a slower write cannot land its os.replace after a newer
@@ -50,6 +48,8 @@ _FILE_PATH: Path = Path(__file__).resolve().parents[3] / "data" / "user_preferen
 
 # Whether the on-disk file has been loaded into the cache yet.
 _loaded: bool = False
+# A read error or a failed backup leaves a file that must not be overwritten.
+_load_failed: bool = False
 
 
 def _read_file() -> dict[str, str]:
@@ -58,64 +58,19 @@ def _read_file() -> dict[str, str]:
     Returns:
         dict[str, str]: Mapping of ``str(user_id)`` to a normalized language
             code. Returns an empty mapping when the file is missing, empty, or
-            malformed (the file is left untouched for manual inspection).
+            malformed. Malformed files are backed up before any new writes.
     """
-    if not _FILE_PATH.exists():
-        return {}
-    try:
-        with open(_FILE_PATH, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
-        logger.error("Failed to read user preferences from %s: %s", _FILE_PATH, exc)
+    global _load_failed
+    raw = read_settings_object(_FILE_PATH)
+    _load_failed = raw is None
+    if raw is None:
         return {}
 
-    if not isinstance(raw, dict):
-        logger.warning("Unexpected user-preferences format in %s: %s", _FILE_PATH, type(raw))
-        return {}
-
-    # Keep only well-formed, supported entries; normalize stored languages.
     result: dict[str, str] = {}
     for user_id, language in raw.items():
         if isinstance(user_id, str) and isinstance(language, str):
             result[user_id] = normalize_language(language)
     return result
-
-
-def _persist(data: dict[str, str]) -> bool:
-    """Atomically write a preferences snapshot to disk.
-
-    Uses a write-to-temp-then-rename pattern (``os.replace`` is atomic on Windows
-    and Unix) so a partial write can never corrupt the live file. Takes an explicit
-    snapshot (captured under ``_lock`` by the caller) and is itself LOCK-FREE, so the
-    potentially slow disk write never blocks concurrent ``get_user_language`` readers.
-
-    Args:
-        data: Snapshot of the ``str(user_id) -> language`` mapping to write.
-
-    Returns:
-        bool: True if the snapshot was durably written to disk; False if the write
-            failed (the error is logged; the in-memory cache is unaffected here).
-    """
-    temp_path: str | None = None
-    try:
-        _FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        fd, temp_path = tempfile.mkstemp(
-            dir=_FILE_PATH.parent, prefix=f".{_FILE_PATH.stem}_", suffix=".tmp"
-        )
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(temp_path, _FILE_PATH)
-        temp_path = None
-        return True
-    except OSError as exc:
-        logger.error("Failed to persist user preferences to %s: %s", _FILE_PATH, exc)
-        return False
-    finally:
-        if temp_path is not None:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
 
 
 def init_language_store(data_dir: Path | None = None) -> None:
@@ -160,6 +115,8 @@ def _ensure_loaded() -> None:
         )
         _languages = _read_file()
         _loaded = True
+    elif _load_failed:
+        _languages = _read_file()
 
 
 def get_user_language(user_id: int) -> str:
@@ -180,7 +137,7 @@ def get_user_language(user_id: int) -> str:
 def set_user_language(user_id: int, language: str) -> bool:
     """Persist a user's language choice.
 
-    The in-memory cache is always updated (so the change takes effect immediately
+    After a successful load the cache is updated (so the change takes effect immediately
     for the running process); the boolean reports only whether the durable disk
     write succeeded, so the caller can surface a silent persistence failure.
 
@@ -191,8 +148,8 @@ def set_user_language(user_id: int, language: str) -> bool:
             value is stored as the default.
 
     Returns:
-        bool: True if the choice was durably persisted to disk; False if only the
-            in-memory cache was updated (the disk write failed and was logged).
+        bool: True if persisted. An unreadable store blocks the update. A failed
+            write after a successful load leaves the change in memory only.
     """
     normalized = normalize_language(language)
     # _write_lock serializes concurrent writers so their os.replace calls land in
@@ -203,6 +160,8 @@ def set_user_language(user_id: int, language: str) -> bool:
     with _write_lock:
         with _lock:
             _ensure_loaded()
+            if _load_failed:
+                return False
             _languages[str(user_id)] = normalized
             snapshot = dict(_languages)
-        return _persist(snapshot)
+        return save_settings_object(_FILE_PATH, snapshot)
