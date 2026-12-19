@@ -21,6 +21,7 @@ from ..exceptions import (
 )
 from ..models import ProviderType, Server, ServerStatus
 from ..models.billing import BillingModel
+from ._inventory import InventoryPages
 from .base import BaseProvider
 from .mixins import HttpClientMixin, RetryConfig, RetryMixin
 
@@ -223,55 +224,55 @@ class HetznerProvider(BaseProvider, HttpClientMixin, RetryMixin):
             List of all items across all pages
 
         Raises:
-            HetznerAPIError: If a page lacks the data key (or it is not a list), or if
-                pagination exceeds MAX_PAGINATION_PAGES.
+            HetznerAPIError: If a page is malformed, the inventory is incomplete,
+                or pagination exceeds MAX_PAGINATION_PAGES.
         """
-        all_items: list[dict[str, Any]] = []
-        page = 1
-        pages_fetched = 0
-
-        while pages_fetched < MAX_PAGINATION_PAGES:
+        inventory = InventoryPages(HetznerAPIError)
+        last_page: int | None = None
+        for page in range(1, MAX_PAGINATION_PAGES + 1):
             url = f"{self.base_url}{endpoint}?page={page}&per_page={per_page}"
+            data = await self._retry_with_backoff(lambda: self._get_json(url))
 
-            async def make_request() -> dict[str, Any]:
-                """Perform a single GET request for the current page and return the parsed JSON."""
-                return await self._get_json(url)
-
-            data = await self._retry_with_backoff(make_request)
-
-            # Append the items from the current page. An ABSENT key is NOT an empty page:
-            # a body missing it is a degraded 200 that would otherwise be reported as an
-            # empty SUCCESS and read downstream as "this account has no servers".
             items = data.get(data_key) if isinstance(data, dict) else None
             if not isinstance(items, list):
-                raise HetznerAPIError(
-                    f"Malformed Hetzner API response for {endpoint}: "
-                    f"'{data_key}' is missing or not a list"
-                )
-            all_items.extend(items)
-            pages_fetched += 1
-
-            # Check whether there is a next page
+                raise HetznerAPIError(f"Missing or invalid '{data_key}' list for {endpoint}")
             meta = data.get("meta", {})
-            pagination = meta.get("pagination", {})
+            pagination = meta.get("pagination", {}) if isinstance(meta, dict) else None
+            if not isinstance(pagination, dict):
+                raise HetznerAPIError(f"Malformed pagination for {endpoint}")
+
+            inventory.add(items, pagination.get("total_entries"))
+            current = pagination.get("page", page)
+            size = pagination.get("per_page", per_page)
+            if type(current) is not int or current != page or type(size) is not int or size < 1:
+                raise HetznerAPIError(f"Invalid page number or size for {endpoint}")
+
+            # last_page and total_entries can be null when the total is unknown.
+            reported = pagination.get("last_page")
+            if reported is not None:
+                if type(reported) is not int or reported < 0:
+                    raise HetznerAPIError(f"Invalid last page for {endpoint}")
+                if last_page is not None and reported != last_page:
+                    raise HetznerAPIError(f"Last page changed while fetching {endpoint}")
+                last_page = reported
+
             next_page = pagination.get("next_page")
-
-            # If there is no next page - exit
             if next_page is None:
-                break
+                empty = page == 1 and not items and last_page == 0
+                if last_page is not None and last_page != page and not empty:
+                    raise HetznerAPIError(f"Incomplete pagination for {endpoint}")
+                if len(items) >= size and "next_page" not in pagination and last_page is None:
+                    raise HetznerAPIError(f"Full page without end marker for {endpoint}")
+                return inventory.finish()
 
-            page = next_page
-        else:
-            # Loop ended because of the page limit (not via break)
-            logger.error(
-                f"Pagination limit reached ({MAX_PAGINATION_PAGES} pages) for {endpoint}. "
-                f"This might indicate an API error or misconfiguration."
-            )
-            raise HetznerAPIError(
-                f"Exceeded maximum pagination pages ({MAX_PAGINATION_PAGES}) for {endpoint}"
-            )
+            if type(next_page) is not int or next_page != page + 1:
+                raise HetznerAPIError(f"Non-sequential next page for {endpoint}")
+            if last_page is not None and next_page > last_page:
+                raise HetznerAPIError(f"Next page exceeds last page for {endpoint}")
 
-        return all_items
+        raise HetznerAPIError(
+            f"Exceeded maximum pagination pages ({MAX_PAGINATION_PAGES}) for {endpoint}"
+        )
 
     def _parse_hetzner_server(self, server_data: dict[str, Any]) -> Server:
         """

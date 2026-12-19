@@ -3,6 +3,7 @@
 import logging
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 
@@ -16,6 +17,7 @@ from ..exceptions import (
 )
 from ..models import ProviderType, Server, ServerStatus
 from ..storage.balance import PrepaidBalanceRecord
+from ._inventory import InventoryPages
 from .base import BaseProvider
 from .mixins import HttpClientMixin, RetryConfig, RetryMixin
 
@@ -230,93 +232,43 @@ class VultrProvider(BaseProvider, HttpClientMixin, RetryMixin):
                 empty or truncated SUCCESS, which downstream cannot tell from servers
                 having genuinely disappeared.
         """
-        all_items: list[dict[str, Any]] = []
-        cursor: str | None = None
-        page = 0
-
-        while True:
-            page += 1
-
-            # Guard against an infinite loop
-            if page > self.MAX_PAGINATION_PAGES:
-                # RAISE rather than return what was collected so far: a truncated list
-                # reported as a success is indistinguishable from servers having been
-                # deleted, and a deterministic cursor loop produces the IDENTICAL
-                # truncated set on the next cycle, which is exactly what the removal
-                # guards accept as confirmation.
-                raise VultrAPIError(
-                    message=(
-                        f"Page limit exceeded ({self.MAX_PAGINATION_PAGES}) for {endpoint}; "
-                        f"the API may have returned an invalid cursor"
-                    ),
-                    status_code=None,
-                    response_body=None,
-                )
-
-            # Build the URL with query parameters
-            url = f"{self.base_url}{endpoint}?per_page={per_page}"
-            if cursor:
-                url += f"&cursor={cursor}"
-
-            # Perform the request with retry
-            async def make_request() -> dict[str, Any]:
-                """Issue a GET to the paginated endpoint URL.
-
-                Returns:
-                    dict[str, Any]: Parsed JSON response body.
-                """
-                return await self._get_json(url)
-
-            data = await self._retry_with_backoff(make_request)
-
-            # Append the items from the current page. An ABSENT key is NOT an empty page:
-            # `{"instances": []}` is a legitimately empty account, while a body missing the
-            # key altogether is a degraded 200 that would otherwise be reported as an empty
-            # SUCCESS and read downstream as "this account has no servers".
+        inventory = InventoryPages(VultrAPIError)
+        params = {"per_page": str(per_page)}
+        seen_cursors: set[str] = set()
+        for _ in range(self.MAX_PAGINATION_PAGES):
+            url = f"{self.base_url}{endpoint}?{urlencode(params)}"
+            data = await self._retry_with_backoff(lambda: self._get_json(url))
             items = data.get(data_key) if isinstance(data, dict) else None
             if not isinstance(items, list):
                 raise VultrAPIError(
-                    message=(
-                        f"Malformed Vultr API response for {endpoint}: "
-                        f"'{data_key}' is missing or is not a list"
-                    ),
+                    f"Malformed Vultr API response for {endpoint}: "
+                    f"'{data_key}' is missing or is not a list",
                     status_code=200,
                     response_body=_describe_body(data),
                 )
-            all_items.extend(items)
 
-            # Check whether a next page exists
-            # IMPORTANT: explicitly distinguish None from an empty string ""
-            meta = data.get("meta")
-            links = meta.get("links") if isinstance(meta, dict) else None
-            next_cursor: Any = links.get("next") if isinstance(links, dict) else None
-
-            # A usable cursor continues; an EXPLICIT empty string is Vultr's documented
-            # end-of-list marker and stops. Anything else — a missing envelope, a missing
-            # or non-string "next" — says nothing about whether more pages exist.
-            has_cursor = isinstance(next_cursor, str) and bool(next_cursor.strip())
-            says_last_page = isinstance(next_cursor, str) and not next_cursor.strip()
-
-            if not has_cursor:
-                if len(items) >= per_page and not says_last_page:
-                    # A page filled to capacity with no cursor AND no end marker cannot be
-                    # told from a truncated one, so believing it is the silent-truncation
-                    # bug this guard exists to remove. A SHORT page is self-evidently the
-                    # last one and needs no envelope to be believed.
+            meta = data.get("meta", {})
+            links = meta.get("links", {}) if isinstance(meta, dict) else None
+            if not isinstance(links, dict):
+                raise VultrAPIError(f"Malformed pagination for {endpoint}")
+            inventory.add(items, meta.get("total"))
+            cursor = links.get("next")
+            if cursor is None:
+                if len(items) >= per_page:
                     raise VultrAPIError(
-                        message=(
-                            f"Malformed Vultr API response for {endpoint}: a full page of "
-                            f"{len(items)} items arrived with no usable meta.links.next "
-                            f"cursor and no end-of-list marker"
-                        ),
+                        f"Full page without cursor or end marker for {endpoint}",
                         status_code=200,
                         response_body=_describe_body(data),
                     )
-                break
+                return inventory.finish()
+            if cursor == "":
+                return inventory.finish()
+            if not isinstance(cursor, str) or not cursor.strip() or cursor in seen_cursors:
+                raise VultrAPIError(f"Invalid or repeated cursor for {endpoint}")
+            seen_cursors.add(cursor)
+            params["cursor"] = cursor
 
-            cursor = next_cursor
-
-        return all_items
+        raise VultrAPIError(f"Page limit exceeded ({self.MAX_PAGINATION_PAGES}) for {endpoint}")
 
     def _parse_vultr_instance(self, instance: dict[str, Any]) -> Server:
         """
