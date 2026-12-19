@@ -124,6 +124,7 @@ class AWSProvider(BaseProvider, RetryMixin):
         self._known_lightsail_regions: set[str] = set()
         self._saved_regions: set[str] = set()
         self._services: dict[str, str | None] | None = None
+        self._saved_server: Callable[[str], Server | None] | None = None
 
         # Semaphore limiting the number of concurrent requests
         self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
@@ -139,8 +140,11 @@ class AWSProvider(BaseProvider, RetryMixin):
     # HELPER METHODS
     # =========================================================================
 
-    def restore_inventory(self, servers: list[Server]) -> None:
-        """Restore service identity and coverage for this account before the first sync."""
+    def restore_inventory(
+        self, servers: list[Server], lookup: Callable[[str], Server | None]
+    ) -> None:
+        """Restore region coverage and retain a lookup for unconfirmed removals."""
+        self._saved_server = lookup
         self._services = {}
         for server in servers:
             if server.provider != ProviderType.AWS or server.effective_alias != self.alias:
@@ -151,7 +155,10 @@ class AWSProvider(BaseProvider, RetryMixin):
             # start with i-, but a Lightsail name can have that prefix too.
             if service is None and not server.id.partition(":")[2].startswith("i-"):
                 service = "lightsail"
-            if service == "lightsail":
+            # Only the legacy Lightsail parser populated hardware fields, even
+            # for zero RAM. Use this clue to probe the region, never to issue a
+            # power command for an ambiguous i-* name.
+            if service == "lightsail" or (service is None and server.ram_mb is not None):
                 self._known_lightsail_regions.add(server.region)
             self._services[server.id] = service
 
@@ -687,11 +694,15 @@ class AWSProvider(BaseProvider, RetryMixin):
             services: dict[str, str | None] = {s.id: s.aws_service for s in servers}
             if len(services) != len(servers):
                 raise AWSAPIError("Duplicate AWS server identity in inventory")
-            if self._services is not None and any(
-                self._services.get(key) not in (None, service)
-                for key, service in services.items()
-            ):
-                raise AWSAPIError("AWS server identity changed service during sync")
+            for server in servers:
+                # The sync guards can retain a record after an empty or short
+                # response. Only the repository knows whether removal landed.
+                previous = self._services.get(server.id) if self._services else None
+                if self._saved_server is not None:
+                    saved = self._saved_server(server.composite_key)
+                    previous = saved.aws_service if saved else None
+                if previous is not None and previous != server.aws_service:
+                    raise AWSAPIError("AWS server identity changed service during sync")
             self._services = services
             return servers
         except AWSAPIError:

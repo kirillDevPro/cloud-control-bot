@@ -327,7 +327,9 @@ class ContainerBuilder:
                     provider = ProviderFactory.create(config=config, api_key=api_key)
 
                 if isinstance(provider, AWSProvider):
-                    provider.restore_inventory(servers_repo.get_all())
+                    provider.restore_inventory(
+                        servers_repo.get_all(), servers_repo.get_by_composite_key
+                    )
                 manager.register_provider(alias, provider, config)
                 logger.debug(f"Provider '{alias}' ({config.type.value}) initialized")
 
