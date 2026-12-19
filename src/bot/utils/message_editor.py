@@ -1,8 +1,14 @@
 """Utilities for safely editing Telegram messages (rich-message path)."""
 
+import asyncio
 import logging
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from weakref import WeakValueDictionary
 
-from aiogram.types import CallbackQuery, InaccessibleMessage, InlineKeyboardMarkup
+from aiogram.fsm.context import FSMContext
+
+from aiogram.types import CallbackQuery, InaccessibleMessage, InlineKeyboardMarkup, TelegramObject
 from aiogram.exceptions import TelegramBadRequest
 
 from .rich import edit_rich
@@ -10,7 +16,70 @@ from .rich import edit_rich
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class _Screen:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    requested: int = 0
+    displayed: int = 0
+
+
+@dataclass
+class _Edit:
+    screen: _Screen
+    order: int
+    state: FSMContext | None = None
+
+
+# A screen lives only as long as it has pending handlers. A slow provider
+# lookup runs outside the edit lock and can be superseded by newer navigation.
+_screens: WeakValueDictionary[tuple[int, int], _Screen] = WeakValueDictionary()
+_edit: ContextVar[_Edit | None] = ContextVar("screen_edit", default=None)
+
+
+async def track_callback_edits(handler, event: TelegramObject, data):
+    """Order callback edits by arrival, independently for each Telegram message."""
+    if not isinstance(event, CallbackQuery) or not event.message:
+        return await handler(event, data)
+    key = (event.message.chat.id, event.message.message_id)
+    screen = _screens.setdefault(key, _Screen())
+    screen.requested += 1
+    token = _edit.set(_Edit(screen, screen.requested))
+    try:
+        return await handler(event, data)
+    finally:
+        _edit.reset(token)
+
+
+async def track_wizard_navigation(handler, event: TelegramObject, data):
+    """Only retire a previous input prompt when its replacement is visible."""
+    edit = _edit.get()
+    if edit and data.get("raw_state") is not None:
+        edit.state = data["state"]
+    return await handler(event, data)
+
+
 async def safe_edit_message(
+    callback: CallbackQuery,
+    new_text: str,
+    new_markup: InlineKeyboardMarkup | None = None,
+) -> bool:
+    """Show the requested screen unless a newer callback already replaced it."""
+    edit = _edit.get()
+    if edit is None:
+        return await _show_message(callback, new_text, new_markup)
+    async with edit.screen.lock:
+        if edit.order < edit.screen.displayed:
+            return False
+        if not await _show_message(callback, new_text, new_markup):
+            return False
+        edit.screen.displayed = edit.order
+        if edit.state is not None:
+            await edit.state.clear()
+            edit.state = None
+        return True
+
+
+async def _show_message(
     callback: CallbackQuery,
     new_text: str,
     new_markup: InlineKeyboardMarkup | None = None,

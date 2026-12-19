@@ -15,6 +15,7 @@ from aiogram.types import ErrorEvent
 
 from ..config import Settings
 from .middlewares import AdminCheckMiddleware, LanguageMiddleware
+from .utils.message_editor import track_callback_edits, track_wizard_navigation
 from .routers import (
     start_router,
     monitoring_router,
@@ -101,13 +102,6 @@ class _ChatIsolation(BaseEventIsolation):
         self._locks.clear()
 
 
-async def _leave_previous_prompt(handler, event, data):
-    """Navigation in a settings or checks keyboard ends any earlier text input."""
-    if data.get("raw_state") is not None:
-        await data["state"].clear()
-    return await handler(event, data)
-
-
 def create_dispatcher(settings: Settings) -> Dispatcher:
     """
     Create and configure the dispatcher.
@@ -152,9 +146,10 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
     language_middleware = LanguageMiddleware()
     dp.message.middleware(language_middleware)
     dp.callback_query.middleware(language_middleware)
+    dp.callback_query.middleware(track_callback_edits)
     for router in (settings_router, checks_router):
         router.callback_query.middleware(dp.fsm)
-        router.callback_query.middleware(_leave_previous_prompt)
+        router.callback_query.middleware(track_wizard_navigation)
 
     # Register routers
     logger.info("Registering routers...")

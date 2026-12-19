@@ -20,7 +20,6 @@ from aiogram.types import CallbackQuery, Message
 from ...background_tasks.service_checks import delete_check_history, forget_check, mark_check_dirty
 from ...models import Server
 from ...models.service_check import CheckDefinition, CheckType
-from ...providers.manager import ProviderManager
 from ...storage import ServersRepository, SqliteStatisticsRepository
 from ...storage.service_checks_store import add_check, delete_check, get_checks, update_check
 from ..filters.menu import MAIN_MENU_LABELS
@@ -38,7 +37,6 @@ from ..utils import decode_callback_data, handle_telegram_errors, safe_edit_mess
 from ..utils.rich import blocks
 from ..utils.server_lookup import resolve_server
 from ..utils.server_state import apply_server_status
-from .servers import render_server_control
 
 logger = logging.getLogger(__name__)
 
@@ -156,34 +154,6 @@ async def callback_checks_list(
         return
     await callback.answer()
     await _show_checks_list(callback, server, shared_state)
-
-
-@checks_router.callback_query(F.data.startswith("chk_back_"))
-@handle_telegram_errors
-async def callback_checks_back(
-    callback: CallbackQuery,
-    servers_repo: ServersRepository,
-    provider_manager: ProviderManager,
-    shared_state: DictProxy,
-) -> None:
-    """Return from the checks list to the server control screen.
-
-    Args:
-        callback: Callback query carrying the encoded server key.
-        servers_repo: Server repository.
-        provider_manager: Provider manager (for the live power status).
-        shared_state: Live ping state for the control screen.
-
-    Returns:
-        None.
-    """
-    server = await resolve_server(callback, servers_repo, "chk_back_")
-    if not server:
-        return
-    await callback.answer()
-    await render_server_control(
-        callback, server, provider_manager.get_provider(server.effective_alias), shared_state
-    )
 
 
 @checks_router.callback_query(F.data.startswith("chk_add_"))
@@ -562,10 +532,10 @@ async def on_port_input(message: Message, state: FSMContext) -> None:
         return
 
     # SSL: keep the port, ask for the optional warn-days override next.
-    await state.update_data(port=port)
-    await state.set_state(CheckForm.waiting_for_warn_days)
     await show_screen(message, _("checks.prompt.warn_days"),
                       get_check_input_cancel_keyboard(server_key))
+    await state.update_data(port=port)
+    await state.set_state(CheckForm.waiting_for_warn_days)
 
 
 @checks_router.message(CheckForm.waiting_for_url)
@@ -588,10 +558,10 @@ async def on_url_input(message: Message, state: FSMContext) -> None:
         await show_screen(message, _("checks.invalid.url"),
                           get_check_input_cancel_keyboard(server_key))
         return
-    await state.update_data(url=url)
-    await state.set_state(CheckForm.waiting_for_keyword)
     await show_screen(message, _("checks.prompt.keyword"),
                       get_check_input_cancel_keyboard(server_key))
+    await state.update_data(url=url)
+    await state.set_state(CheckForm.waiting_for_keyword)
 
 
 @checks_router.message(CheckForm.waiting_for_keyword)
@@ -615,10 +585,10 @@ async def on_keyword_input(message: Message, state: FSMContext) -> None:
         await show_screen(message, _("checks.invalid.keyword"),
                           get_check_input_cancel_keyboard(server_key))
         return
-    await state.update_data(keyword=keyword)
-    await state.set_state(CheckForm.waiting_for_expected_status)
     await show_screen(message, _("checks.prompt.status"),
                       get_check_input_cancel_keyboard(server_key))
+    await state.update_data(keyword=keyword)
+    await state.set_state(CheckForm.waiting_for_expected_status)
 
 
 @checks_router.message(CheckForm.waiting_for_expected_status)

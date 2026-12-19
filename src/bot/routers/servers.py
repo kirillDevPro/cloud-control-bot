@@ -377,6 +377,34 @@ async def callback_servers_refresh(
     )
 
 
+@servers_router.callback_query(F.data.startswith("chk_back_"))
+@handle_telegram_errors
+async def callback_checks_back(
+    callback: CallbackQuery,
+    servers_repo: ServersRepository,
+    provider_manager: ProviderManager,
+    shared_state: DictProxy,
+) -> None:
+    """Return from the checks list to the server control screen.
+
+    Args:
+        callback: Callback query carrying the encoded server key.
+        servers_repo: Server repository.
+        provider_manager: Provider manager (for the live power status).
+        shared_state: Live ping state for the control screen.
+
+    Returns:
+        None.
+    """
+    server = await resolve_server(callback, servers_repo, "chk_back_")
+    if not server:
+        return
+    await callback.answer()
+    await render_server_control(
+        callback, server, provider_manager.get_provider(server.effective_alias), shared_state
+    )
+
+
 @servers_router.callback_query(F.data.startswith("server_control_"))
 @handle_telegram_errors
 async def callback_server_control(
