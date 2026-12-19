@@ -17,6 +17,7 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from contextlib import closing
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -26,7 +27,7 @@ MAX_CACHE_SIZE = 1000
 
 # Call counter for periodic cleanup
 _encode_call_counter = 0
-CLEANUP_INTERVAL = 1000  # Run cleanup every 1000 encode calls
+CLEANUP_INTERVAL = 1000  # Run cleanup every 1000 persistent cache writes
 
 # Maximum rows kept in the SQLite cache. created_at is refreshed on every read,
 # so the cap evicts genuinely least-recently-used hashes, never live buttons.
@@ -43,6 +44,7 @@ _callback_cache: OrderedDict[str, str] = OrderedDict()
 # root (never CWD-relative); init_callback_cache() re-points it at the configured
 # DATA_DIR during app startup so it lives next to the other data files.
 DB_PATH = Path(__file__).resolve().parents[3] / "data" / "callback_cache.db"
+_initialized_path: Path | None = None
 
 
 def _init_db() -> None:
@@ -51,8 +53,9 @@ def _init_db() -> None:
 
     Creates the table if it does not exist.
     """
+    global _initialized_path
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
+    with closing(sqlite3.connect(DB_PATH)) as conn, conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS callback_cache (
                 hash TEXT PRIMARY KEY,
@@ -65,6 +68,14 @@ def _init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_callback_cache_created_at
             ON callback_cache(created_at)
         """)
+    _initialized_path = DB_PATH
+
+
+def _connect() -> sqlite3.Connection:
+    """Allow standalone use without creating a database at import time."""
+    if _initialized_path != DB_PATH:
+        _init_db()
+    return sqlite3.connect(DB_PATH, timeout=5.0)
 
 
 def _save_to_db(server_hash: str, server_key: str) -> None:
@@ -76,12 +87,12 @@ def _save_to_db(server_hash: str, server_key: str) -> None:
         server_key: Full server key
     """
     try:
-        with sqlite3.connect(DB_PATH, timeout=5.0) as conn:
+        with closing(_connect()) as conn, conn:
             conn.execute(
                 "INSERT OR REPLACE INTO callback_cache (hash, server_key, created_at) VALUES (?, ?, ?)",
                 (server_hash, server_key, int(time.time())),
             )
-    except sqlite3.Error as e:
+    except (sqlite3.Error, OSError) as e:
         logger.error(f"Failed to save callback hash to DB: {e}")
 
 
@@ -96,7 +107,7 @@ def _load_from_db(server_hash: str) -> str | None:
         The server_key, or None if not found
     """
     try:
-        with sqlite3.connect(DB_PATH, timeout=5.0) as conn:
+        with closing(_connect()) as conn, conn:
             row = conn.execute(
                 "SELECT server_key FROM callback_cache WHERE hash = ?", (server_hash,)
             ).fetchone()
@@ -109,7 +120,7 @@ def _load_from_db(server_hash: str) -> str | None:
                 (int(time.time()), server_hash),
             )
             return row[0]
-    except sqlite3.Error as e:
+    except (sqlite3.Error, OSError) as e:
         logger.error(f"Failed to load callback hash from DB: {e}")
         return None
 
@@ -128,7 +139,7 @@ def _cleanup_excess_entries(max_rows: int = MAX_DB_ROWS) -> None:
         max_rows: Maximum number of mappings to retain.
     """
     try:
-        with sqlite3.connect(DB_PATH, timeout=5.0) as conn:
+        with closing(_connect()) as conn, conn:
             conn.execute(
                 """
                 DELETE FROM callback_cache
@@ -140,7 +151,7 @@ def _cleanup_excess_entries(max_rows: int = MAX_DB_ROWS) -> None:
                 """,
                 (max_rows,),
             )
-    except sqlite3.Error as e:
+    except (sqlite3.Error, OSError) as e:
         logger.error(f"Failed to cleanup excess callback hashes: {e}")
 
 
@@ -155,16 +166,22 @@ def init_callback_cache(data_dir: Path | None = None) -> None:
         data_dir: Directory holding the data files. When None, keeps the current
             DB_PATH (the project-root default).
     """
-    global DB_PATH
-    if data_dir is not None:
-        DB_PATH = Path(data_dir) / "callback_cache.db"
-    _init_db()
+    global DB_PATH, _encode_call_counter
+    with _cache_lock:
+        if data_dir is not None:
+            DB_PATH = Path(data_dir) / "callback_cache.db"
+        _callback_cache.clear()
+        _encode_call_counter = 0
+        _init_db()
     _cleanup_excess_entries()
 
 
-# Initialize the database at the default (project-root) path on import so the
-# module is usable before init_callback_cache() runs (e.g. in tests).
-_init_db()
+def _remember(server_hash: str, server_key: str) -> None:
+    """Keep the most recent mappings in memory. Caller holds _cache_lock."""
+    _callback_cache[server_hash] = server_key
+    _callback_cache.move_to_end(server_hash)
+    while len(_callback_cache) > MAX_CACHE_SIZE:
+        _callback_cache.popitem(last=False)
 
 
 def _hash_server_key(server_key: str) -> str:
@@ -187,45 +204,35 @@ def encode_callback_data(prefix: str, server_key: str, max_length: int = 64) -> 
     Args:
         prefix: Callback prefix (e.g. "server_control_")
         server_key: Server key (provider:server_id or provider:region:server_id)
-        max_length: Maximum callback_data length (default: 64 for Telegram)
+        max_length: Maximum UTF-8 byte length (default: 64 for Telegram)
 
     Returns:
         Encoded callback_data
+
+    Raises:
+        ValueError: If even a shortened key cannot fit after the prefix.
     """
     global _encode_call_counter
 
-    # Periodic cleanup (prevents the database from growing unbounded)
-    _encode_call_counter += 1
-    if _encode_call_counter >= CLEANUP_INTERVAL:
-        _encode_call_counter = 0
-        try:
-            _cleanup_excess_entries()
-        except Exception as e:
-            logger.debug(f"Cleanup error: {e}")
-
     full_callback = f"{prefix}{server_key}"
-
-    # If it fits, return it as is
-    if len(full_callback) <= max_length:
+    if len(full_callback.encode("utf-8")) <= max_length:
         return full_callback
 
-    # Otherwise shorten the server_key via a hash
     server_hash = _hash_server_key(server_key)
-
-    # Thread-safe insertion into the cache with LRU eviction
-    with _cache_lock:
-        _callback_cache[server_hash] = server_key
-        _callback_cache.move_to_end(server_hash)  # LRU: move to the end
-
-        # Cap the cache size (evict the oldest entries)
-        while len(_callback_cache) > MAX_CACHE_SIZE:
-            _callback_cache.popitem(last=False)
-
-    # Persist to SQLite
-    _save_to_db(server_hash, server_key)
-
     short_callback = f"{prefix}#{server_hash}"
+    if len(short_callback.encode("utf-8")) > max_length:
+        raise ValueError("Callback prefix leaves too little room for a shortened key")
 
+    with _cache_lock:
+        _remember(server_hash, server_key)
+        _encode_call_counter += 1
+        cleanup = _encode_call_counter >= CLEANUP_INTERVAL
+        if cleanup:
+            _encode_call_counter = 0
+
+    _save_to_db(server_hash, server_key)
+    if cleanup:
+        _cleanup_excess_entries()
     return short_callback
 
 
@@ -241,8 +248,10 @@ def decode_callback_data(callback_data: str, prefix: str = "") -> str | None:
         The full server_key, or None on error
     """
     try:
-        # Strip the prefix
-        server_key = callback_data.replace(prefix, "") if prefix else callback_data
+        # An action name can also occur inside a provider alias or server ID.
+        if not callback_data.startswith(prefix):
+            return None
+        server_key = callback_data.removeprefix(prefix)
 
         # Check whether this is a hash (starts with #)
         if server_key.startswith("#"):
@@ -260,11 +269,7 @@ def decode_callback_data(callback_data: str, prefix: str = "") -> str | None:
             if db_result:
                 # Add to the in-memory cache to speed up subsequent lookups
                 with _cache_lock:
-                    _callback_cache[server_hash] = db_result
-                    _callback_cache.move_to_end(server_hash)
-                    # Cap the cache size
-                    while len(_callback_cache) > MAX_CACHE_SIZE:
-                        _callback_cache.popitem(last=False)
+                    _remember(server_hash, db_result)
                 return db_result
 
             logger.error(f"Hash not found in cache or DB: #{server_hash}")
