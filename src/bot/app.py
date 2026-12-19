@@ -146,7 +146,7 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
     language_middleware = LanguageMiddleware()
     dp.message.middleware(language_middleware)
     dp.callback_query.middleware(language_middleware)
-    dp.callback_query.middleware(track_callback_edits)
+    dp.callback_query.outer_middleware(track_callback_edits)
     for router in (settings_router, checks_router):
         router.callback_query.middleware(dp.fsm)
         router.callback_query.middleware(track_wizard_navigation)

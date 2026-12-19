@@ -53,9 +53,23 @@ async def track_callback_edits(handler, event: TelegramObject, data):
 async def track_wizard_navigation(handler, event: TelegramObject, data):
     """Only retire a previous input prompt when its replacement is visible."""
     edit = _edit.get()
+    if edit and edit.order < edit.screen.displayed:
+        await answer_navigation(event)
+        return None
     if edit and data.get("raw_state") is not None:
         edit.state = data["state"]
     return await handler(event, data)
+
+
+async def answer_navigation(callback, text: str | None = None, *, show_alert: bool = False) -> None:
+    """An expired button acknowledgement does not prevent a screen refresh."""
+    try:
+        await callback.answer(text, show_alert=show_alert)
+    except TelegramBadRequest as exc:
+        error = str(exc).lower()
+        if not any(reason in error for reason in ("query is too old", "query id is invalid", "query_id_invalid")):
+            raise
+        logger.debug("Navigation acknowledgement expired")
 
 
 async def safe_edit_message(

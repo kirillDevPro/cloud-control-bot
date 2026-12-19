@@ -41,6 +41,7 @@ from ..utils import (
     safe_edit_message,
     show_screen,
 )
+from ..utils.message_editor import answer_navigation
 from ..utils.rich import blocks, stack
 from ...storage.runtime_settings import (
     get_balance_alert_settings,
@@ -249,7 +250,7 @@ async def callback_settings_back(callback: CallbackQuery) -> None:
 
 @settings_router.callback_query(F.data.startswith("set_lang_"))
 @handle_telegram_errors
-async def callback_set_language(callback: CallbackQuery) -> None:
+async def callback_set_language(callback: CallbackQuery, state: FSMContext | None = None) -> None:
     """Persist the chosen language and drop to one clean main-menu screen in it.
 
     Stores the choice, activates it for the rest of this update, then replaces the
@@ -263,6 +264,7 @@ async def callback_set_language(callback: CallbackQuery) -> None:
 
     Args:
         callback: Callback query whose data is ``set_lang_<code>``.
+        state: Active input to clear once the replacement menu arrives.
 
     Returns:
         None.
@@ -297,9 +299,11 @@ async def callback_set_language(callback: CallbackQuery) -> None:
     # re-send the main menu. reset_screen_from_callback removes the picker and sends
     # the menu as a PERSISTENT (untracked) screen, so its reply keyboard is not lost
     # when the user later navigates to another section.
-    await reset_screen_from_callback(
+    sent = await reset_screen_from_callback(
         callback, _("settings.menu_updated"), get_main_menu_keyboard()
     )
+    if sent is not None and state is not None:
+        await state.clear()
 
 
 @settings_router.callback_query(F.data == "settings_balance")
@@ -320,11 +324,8 @@ async def callback_open_balance(callback: CallbackQuery, state: FSMContext) -> N
     await state.clear()
     settings = await asyncio.to_thread(get_balance_alert_settings)
     if settings is None:
-        try:
-            await callback.answer(_("common.settings_unavailable"), show_alert=True)
-        finally:
-            # The input state has already been cleared. Leave the prompt too.
-            await safe_edit_message(callback, _menu_text(), get_settings_menu_keyboard())
+        await answer_navigation(callback, _("common.settings_unavailable"), show_alert=True)
+        await safe_edit_message(callback, _menu_text(), get_settings_menu_keyboard())
         return
     await _answer_and_refresh_balance(callback)
 
@@ -333,17 +334,14 @@ async def _answer_and_refresh_balance(
     callback: CallbackQuery, toast: str | None = None, *, show_alert: bool = False
 ) -> None:
     """Render the latest state even if the answer arrived late or expired."""
-    try:
-        await callback.answer(toast, show_alert=show_alert)
-    finally:
-        # This store has already loaded successfully. Its cache is updated by
-        # concurrent admin actions while Telegram processes the acknowledgement.
-        settings = get_balance_alert_settings()
-        if settings is not None:
-            enabled, threshold = settings
-            await safe_edit_message(
-                callback, _balance_alerts_text(enabled, threshold), get_balance_alerts_keyboard(enabled)
-            )
+    await answer_navigation(callback, toast, show_alert=show_alert)
+    # Concurrent admin actions may have updated the cache during the acknowledgement.
+    settings = get_balance_alert_settings()
+    if settings is not None:
+        enabled, threshold = settings
+        await safe_edit_message(
+            callback, _balance_alerts_text(enabled, threshold), get_balance_alerts_keyboard(enabled)
+        )
 
 
 @settings_router.callback_query(F.data.in_({"bal_alerts_on", "bal_alerts_off"}))
@@ -419,6 +417,6 @@ async def callback_custom_threshold(callback: CallbackQuery, state: FSMContext) 
     Returns:
         None.
     """
+    await answer_navigation(callback)
     if await safe_edit_message(callback, _balance_prompt_text(), get_balance_threshold_cancel_keyboard()):
         await state.set_state(BalanceThresholdForm.waiting_for_value)
-    await callback.answer()

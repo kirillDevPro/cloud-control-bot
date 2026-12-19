@@ -34,6 +34,7 @@ from ..keyboards import (
     get_main_menu_keyboard,
 )
 from ..utils import decode_callback_data, handle_telegram_errors, safe_edit_message, show_screen
+from ..utils.message_editor import answer_navigation
 from ..utils.rich import blocks
 from ..utils.server_lookup import resolve_server
 from ..utils.server_state import apply_server_status
@@ -203,12 +204,12 @@ async def _start_wizard(
     server = await resolve_server(callback, servers_repo, prefix)
     if not server:
         return
+    await answer_navigation(callback)
     if await safe_edit_message(
         callback, _(prompt_key), get_check_input_cancel_keyboard(server.composite_key)
     ):
         await state.set_data({"server_key": server.composite_key, "check_type": check_type.value})
         await state.set_state(first_state)
-    await callback.answer()
 
 
 @checks_router.callback_query(F.data.startswith("chk_ntcp_"))
@@ -319,10 +320,9 @@ async def _render_detail(
     if not server or server.composite_key != server_key or not check:
         await callback.answer(_("checks.not_found"))
         return
-    if persisted:
-        await callback.answer()
-    else:
-        await callback.answer(_("checks.not_saved"), show_alert=True)
+    await answer_navigation(
+        callback, None if persisted else _("checks.not_saved"), show_alert=not persisted
+    )
     all_stats = await asyncio.to_thread(
         stats_repo.get_check_statistics, server.id, server.effective_alias, 24
     )
@@ -417,7 +417,7 @@ async def callback_check_delete_confirmed(
     forget_check(server_key, check_id)
     try:
         # Acknowledge the configuration change before waiting on a busy DB.
-        await callback.answer(_("checks.deleted") if persisted else _("checks.not_saved"))
+        await answer_navigation(callback, _("checks.deleted") if persisted else _("checks.not_saved"))
     finally:
         if persisted:
             await asyncio.to_thread(delete_check_history, stats_repo, server, check_id)
