@@ -229,6 +229,7 @@ class HetznerProvider(BaseProvider, HttpClientMixin, RetryMixin):
         """
         inventory = InventoryPages(HetznerAPIError)
         last_page: int | None = None
+        page_size = per_page
         for page in range(1, MAX_PAGINATION_PAGES + 1):
             url = f"{self.base_url}{endpoint}?page={page}&per_page={per_page}"
             data = await self._retry_with_backoff(lambda: self._get_json(url))
@@ -243,9 +244,14 @@ class HetznerProvider(BaseProvider, HttpClientMixin, RetryMixin):
 
             inventory.add(items, pagination.get("total_entries"))
             current = pagination.get("page", page)
-            size = pagination.get("per_page", per_page)
+            size = pagination.get("per_page", page_size)
             if type(current) is not int or current != page or type(size) is not int or size < 1:
                 raise HetznerAPIError(f"Invalid page number or size for {endpoint}")
+            # A change in the offset multiplier can skip IDs even with consecutive
+            # page numbers. Accept a provider cap on the first page only.
+            if (page > 1 and size != page_size) or len(items) > size:
+                raise HetznerAPIError(f"Inconsistent page size for {endpoint}")
+            page_size = size
 
             # last_page and total_entries can be null when the total is unknown.
             reported = pagination.get("last_page")
@@ -267,6 +273,8 @@ class HetznerProvider(BaseProvider, HttpClientMixin, RetryMixin):
 
             if type(next_page) is not int or next_page != page + 1:
                 raise HetznerAPIError(f"Non-sequential next page for {endpoint}")
+            if len(items) < size and pagination.get("total_entries") is None:
+                raise HetznerAPIError(f"Short intermediate page for {endpoint}")
             if last_page is not None and next_page > last_page:
                 raise HetznerAPIError(f"Next page exceeds last page for {endpoint}")
 
