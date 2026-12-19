@@ -23,6 +23,7 @@ from ..exceptions import (
     AWSPermissionError,
     AWSServiceError,
     AWSThrottlingError,
+    PowerActionUnconfirmed,
 )
 from ..models import Server, ServerStatus
 from ..models.billing import BillingModel
@@ -933,7 +934,7 @@ class AWSProvider(BaseProvider, RetryMixin):
         lightsail_operation: Callable[[Any, str], Any] | None,
         operation_name: str,
     ) -> bool:
-        """Retry a power operation only on the service that reported this server."""
+        """Dispatch once to the owning service. A lost reply is not a rejection."""
         parsed = self._validate_composite_key(server_id)
         if not parsed:
             return False
@@ -949,12 +950,20 @@ class AWSProvider(BaseProvider, RetryMixin):
             else:
                 logger.warning("Unsupported or unresolved AWS action %s on %s", operation_name, server_id)
                 return False
-            await self._retry_with_backoff(lambda: asyncio.to_thread(operation, client, instance_id))
+            await self._retry_with_backoff(
+                lambda: asyncio.to_thread(operation, client, instance_id),
+                config=RetryConfig(max_retries=1),
+            )
             logger.info("[OK] AWS %s %s on %s", service, operation_name, server_id)
             return True
-        except Exception as e:
-            logger.error(f"[FAIL] AWS {service} {operation_name} on {server_id}: {e}", exc_info=True)
+        except (
+            AWSAuthenticationError, AWSPermissionError, AWSNotFoundError,
+            AWSInvalidStateError, AWSThrottlingError,
+        ) as e:
+            logger.error(f"[FAIL] AWS {service} {operation_name} on {server_id}: {e}")
             return False
+        except Exception as e:
+            raise PowerActionUnconfirmed(f"Unconfirmed AWS {operation_name}") from e
 
     async def start_server(self, server_id: str) -> bool:
         """

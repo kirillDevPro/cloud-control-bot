@@ -27,6 +27,10 @@ class MonitoringError(Exception):
         return self.message
 
 
+class PowerActionUnconfirmed(MonitoringError):
+    """The provider may have accepted a command but did not confirm its outcome."""
+
+
 # ========== VULTR API ERRORS ==========
 
 

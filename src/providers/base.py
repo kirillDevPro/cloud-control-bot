@@ -89,10 +89,11 @@ class BaseProvider(ABC):
             server_id: Server ID
 
         Returns:
-            bool: True if the operation succeeded, False otherwise
+            bool: True for an accepted request, False for a known rejection.
 
         Raises:
-            Exception: On API errors
+            PowerActionUnconfirmed: The provider may have accepted the request.
+            Exception: On other API errors.
         """
         pass
 
@@ -105,10 +106,11 @@ class BaseProvider(ABC):
             server_id: Server ID
 
         Returns:
-            bool: True if the operation succeeded, False otherwise
+            bool: True for an accepted request, False for a known rejection.
 
         Raises:
-            Exception: On API errors
+            PowerActionUnconfirmed: The provider may have accepted the request.
+            Exception: On other API errors.
         """
         pass
 
@@ -124,10 +126,11 @@ class BaseProvider(ABC):
             server_id: Server ID
 
         Returns:
-            bool: True if the operation succeeded, False otherwise
+            bool: True for an accepted request, False for a known rejection.
 
         Raises:
-            Exception: On API errors
+            PowerActionUnconfirmed: The provider may have accepted the request.
+            Exception: On other API errors.
         """
         pass
 
@@ -140,10 +143,11 @@ class BaseProvider(ABC):
             server_id: Server ID
 
         Returns:
-            bool: True if the operation succeeded, False otherwise
+            bool: True for an accepted request, False for a known rejection.
 
         Raises:
-            Exception: On API errors
+            PowerActionUnconfirmed: The provider may have accepted the request.
+            Exception: On other API errors.
         """
         pass
 

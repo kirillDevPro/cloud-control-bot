@@ -130,12 +130,10 @@ MESSAGES: dict[str, str] = {
     'srv.confirm_generic_title': '⚠️ <b>Подтверждение операции</b>',
     'srv.confirm_generic_server': 'Сервер: <b>{name}</b>',
     'srv.confirm_generic_action': 'Операция: {action}',
-    'srv.op_success_title': '✅ <b>Операция выполнена</b>',
-    'srv.op_success_body': 'Сервер <b>{name}</b> {action}.',
-    'srv.op_success_hint': (
-        'ℹ️ <i>Изменения вступят в силу через 30-60 секунд.\n'
-        "Используйте кнопку 'Обновить' для проверки.</i>"
-    ),
+    'srv.op_unconfirmed': '⚠️ Провайдер не подтвердил команду. Перед повтором проверьте состояние сервера.',
+    'srv.op_success_title': '✅ <b>Команда принята</b>',
+    'srv.op_success_body': 'Провайдер получил запрос {action} сервер <b>{name}</b>.',
+    'srv.op_success_hint': 'ℹ️ <i>Нажмите «Обновить», чтобы проверить состояние сервера.</i>',
     'srv.op_error_title': '❌ <b>Ошибка {action}</b>',
     'srv.op_error_body': 'Не удалось выполнить операцию для сервера <b>{name}</b>.',
     'srv.op_error_details': '<b>Детали:</b> {error}',
@@ -150,11 +148,11 @@ MESSAGES: dict[str, str] = {
     'error.locked': 'Сервер {resource_id} занят — выполняется другая операция.',
     'error.provider_api': 'Ошибка связи с API {provider} — временная проблема, попробуйте позже.',
     # action
-    'action.start.done': 'запущен',
-    'action.stop.done': 'остановлен',
-    'action.reboot.done': 'перезагружен',
-    'action.shutdown.done': 'выключен',
-    'action.generic.done': 'обработан',
+    'action.start.request': 'запустить',
+    'action.stop.request': 'остановить',
+    'action.reboot.request': 'перезагрузить',
+    'action.shutdown.request': 'мягко выключить',
+    'action.generic.request': 'изменить',
     'action.start.err': 'запуска',
     'action.stop.err': 'остановки',
     'action.reboot.err': 'перезагрузки',

@@ -7,6 +7,7 @@ from multiprocessing.managers import DictProxy
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery
 
+from ...exceptions import PowerActionUnconfirmed
 from ...models import Server
 from ...providers.base import BaseProvider
 from ...storage import ServersRepository, SqliteStatisticsRepository
@@ -25,7 +26,7 @@ from ..utils import (
     apply_shared_status,
     show_screen,
 )
-from ..utils.power import finish_power_action, reserve_power_action
+from ..utils.power import PowerReservation, finish_power_action, reserve_power_action
 from ..utils.server_lookup import resolve_server
 from ..utils.server_state import apply_server_status
 from ...storage.service_checks_store import get_checks
@@ -52,6 +53,7 @@ async def render_server_control(
     provider: BaseProvider | None,
     shared_state: DictProxy,
     stats_repo: SqliteStatisticsRepository | None = None,
+    reservation: PowerReservation | None = None,
 ) -> None:
     """Use one control screen for opening, refreshing, and returning from an action."""
     power_status = None
@@ -73,6 +75,8 @@ async def render_server_control(
             stats_repo.get_recent_errors, server.id, server.effective_alias, limit=5
         )
 
+    if reservation is not None and not reservation.is_current(server.composite_key):
+        return
     state = apply_server_status(server, shared_state)
     await safe_edit_message(
         callback,
@@ -132,6 +136,9 @@ async def _execute_power_action(
         try:
             success = await operation(server.id)
             keep_cooldown = success
+        except PowerActionUnconfirmed:
+            logger.warning("Power action %s on %s is unconfirmed", action, key, exc_info=True)
+            success = None
         except Exception as exc:
             logger.error(f"Failed to execute operation '{action}': {exc}", exc_info=True)
             success = False
@@ -147,7 +154,7 @@ async def _execute_power_action(
 
     await asyncio.sleep(OPERATION_RESULT_DELAY)
     if reservation.is_current(key):
-        await render_server_control(callback, server, provider, shared_state)
+        await render_server_control(callback, server, provider, shared_state, reservation=reservation)
 
 
 def _parse_confirm_action(callback_data: str, base_prefix: str) -> tuple[str | None, str | None]:

@@ -130,12 +130,10 @@ MESSAGES: dict[str, str] = {
     'srv.confirm_generic_title': '⚠️ <b>Confirmar operación</b>',
     'srv.confirm_generic_server': 'Servidor: <b>{name}</b>',
     'srv.confirm_generic_action': 'Operación: {action}',
-    'srv.op_success_title': '✅ <b>Operación completada</b>',
-    'srv.op_success_body': 'El servidor <b>{name}</b> se ha {action}.',
-    'srv.op_success_hint': (
-        'ℹ️ <i>Los cambios surten efecto en 30-60 segundos.\n'
-        "Usa el botón 'Actualizar' para comprobar.</i>"
-    ),
+    'srv.op_unconfirmed': '⚠️ El proveedor no confirmó la orden. Comprueba el estado del servidor antes de volver a intentarlo.',
+    'srv.op_success_title': '✅ <b>Orden aceptada</b>',
+    'srv.op_success_body': 'El proveedor recibió la solicitud para {action} el servidor <b>{name}</b>.',
+    'srv.op_success_hint': 'ℹ️ <i>Pulsa Actualizar para comprobar el estado del servidor.</i>',
     'srv.op_error_title': '❌ <b>Falló: {action}</b>',
     'srv.op_error_body': 'No se pudo completar la operación para el servidor <b>{name}</b>.',
     'srv.op_error_details': '<b>Detalles:</b> {error}',
@@ -150,11 +148,11 @@ MESSAGES: dict[str, str] = {
     'error.locked': 'El servidor {resource_id} está ocupado — hay otra operación en curso.',
     'error.provider_api': 'Error de comunicación con la API de {provider} — un problema temporal, inténtalo más tarde.',
     # action
-    'action.start.done': 'iniciado',
-    'action.stop.done': 'detenido',
-    'action.reboot.done': 'reiniciado',
-    'action.shutdown.done': 'apagado',
-    'action.generic.done': 'procesado',
+    'action.start.request': 'iniciar',
+    'action.stop.request': 'detener',
+    'action.reboot.request': 'reiniciar',
+    'action.shutdown.request': 'apagar',
+    'action.generic.request': 'gestionar',
     'action.start.err': 'Inicio',
     'action.stop.err': 'Detención',
     'action.reboot.err': 'Reinicio',

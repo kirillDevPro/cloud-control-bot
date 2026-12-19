@@ -130,12 +130,10 @@ MESSAGES: dict[str, str] = {
     'srv.confirm_generic_title': '⚠️ <b>Confirm operation</b>',
     'srv.confirm_generic_server': 'Server: <b>{name}</b>',
     'srv.confirm_generic_action': 'Operation: {action}',
-    'srv.op_success_title': '✅ <b>Operation completed</b>',
-    'srv.op_success_body': 'Server <b>{name}</b> has been {action}.',
-    'srv.op_success_hint': (
-        'ℹ️ <i>Changes take effect in 30-60 seconds.\n'
-        "Use the 'Refresh' button to check.</i>"
-    ),
+    'srv.op_unconfirmed': '⚠️ The provider did not confirm the command. Check the server status before trying again.',
+    'srv.op_success_title': '✅ <b>Command accepted</b>',
+    'srv.op_success_body': 'The provider received the request to {action} <b>{name}</b>.',
+    'srv.op_success_hint': 'ℹ️ <i>Use Refresh to check the server status.</i>',
     'srv.op_error_title': '❌ <b>{action} failed</b>',
     'srv.op_error_body': 'The operation for server <b>{name}</b> could not be completed.',
     'srv.op_error_details': '<b>Details:</b> {error}',
@@ -150,11 +148,11 @@ MESSAGES: dict[str, str] = {
     'error.locked': 'Server {resource_id} is busy — another operation is in progress.',
     'error.provider_api': 'Error communicating with the {provider} API — a temporary problem, please try again later.',
     # action
-    'action.start.done': 'started',
-    'action.stop.done': 'stopped',
-    'action.reboot.done': 'rebooted',
-    'action.shutdown.done': 'shut down',
-    'action.generic.done': 'processed',
+    'action.start.request': 'start',
+    'action.stop.request': 'stop',
+    'action.reboot.request': 'reboot',
+    'action.shutdown.request': 'shut down',
+    'action.generic.request': 'manage',
     'action.start.err': 'Start',
     'action.stop.err': 'Stop',
     'action.reboot.err': 'Reboot',

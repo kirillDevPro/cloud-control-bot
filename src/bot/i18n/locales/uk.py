@@ -130,12 +130,10 @@ MESSAGES: dict[str, str] = {
     'srv.confirm_generic_title': '⚠️ <b>Підтвердження операції</b>',
     'srv.confirm_generic_server': 'Сервер: <b>{name}</b>',
     'srv.confirm_generic_action': 'Операція: {action}',
-    'srv.op_success_title': '✅ <b>Операцію виконано</b>',
-    'srv.op_success_body': 'Сервер <b>{name}</b> {action}.',
-    'srv.op_success_hint': (
-        'ℹ️ <i>Зміни наберуть чинності за 30-60 секунд.\n'
-        "Використовуйте кнопку 'Оновити' для перевірки.</i>"
-    ),
+    'srv.op_unconfirmed': '⚠️ Провайдер не підтвердив команду. Перед повторною спробою перевірте стан сервера.',
+    'srv.op_success_title': '✅ <b>Команду прийнято</b>',
+    'srv.op_success_body': 'Провайдер отримав запит {action} сервер <b>{name}</b>.',
+    'srv.op_success_hint': 'ℹ️ <i>Натисніть «Оновити», щоб перевірити стан сервера.</i>',
     'srv.op_error_title': '❌ <b>Помилка {action}</b>',
     'srv.op_error_body': 'Не вдалося виконати операцію для сервера <b>{name}</b>.',
     'srv.op_error_details': '<b>Деталі:</b> {error}',
@@ -150,11 +148,11 @@ MESSAGES: dict[str, str] = {
     'error.locked': 'Сервер {resource_id} зайнятий — виконується інша операція.',
     'error.provider_api': 'Помилка під час звернення до API {provider} — тимчасова проблема, спробуйте пізніше.',
     # action
-    'action.start.done': 'запущено',
-    'action.stop.done': 'зупинено',
-    'action.reboot.done': 'перезавантажено',
-    'action.shutdown.done': 'вимкнено',
-    'action.generic.done': 'оброблено',
+    'action.start.request': 'запустити',
+    'action.stop.request': 'зупинити',
+    'action.reboot.request': 'перезавантажити',
+    'action.shutdown.request': 'м’яко вимкнути',
+    'action.generic.request': 'змінити',
     'action.start.err': 'запуску',
     'action.stop.err': 'зупинки',
     'action.reboot.err': 'перезавантаження',

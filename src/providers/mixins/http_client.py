@@ -7,6 +7,8 @@ from typing import Any
 
 import httpx
 
+from ...exceptions import PowerActionUnconfirmed
+
 
 class HttpClientMixin:
     """
@@ -84,19 +86,23 @@ class HttpClientMixin:
         response.raise_for_status()
         return response.json()
 
-    async def _post_json(self, url: str) -> dict[str, Any]:
-        """Perform a POST request and decode its JSON response."""
+    async def _post_power_action(self, url: str, *, expect_action: bool) -> bool:
+        """Submit once. Repeating a timed-out POST could reboot a server twice."""
         client = await self._get_client()
-        response = await client.post(url)
-        response.raise_for_status()
-        return response.json()
-
-    async def _post_without_json(self, url: str) -> httpx.Response:
-        """Perform a POST request without decoding the response body."""
-        client = await self._get_client()
-        response = await client.post(url)
-        response.raise_for_status()
-        return response
+        try:
+            response = await client.post(url)
+            if 400 <= response.status_code < 500 and response.status_code != 408:
+                return False
+            response.raise_for_status()
+            if expect_action:
+                status = response.json()["action"]["status"]
+                if status == "error":
+                    return False
+                if status not in ("running", "success"):
+                    raise ValueError("Invalid action status")
+            return True
+        except Exception as exc:
+            raise PowerActionUnconfirmed("Unconfirmed power request") from exc
 
     async def close(self) -> None:
         """Close the HTTP client."""

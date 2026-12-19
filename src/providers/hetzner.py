@@ -23,7 +23,7 @@ from ..models import ProviderType, Server, ServerStatus
 from ..models.billing import BillingModel
 from ._inventory import InventoryPages
 from .base import BaseProvider
-from .mixins import HttpClientMixin, RetryConfig, RetryMixin
+from .mixins import HttpClientMixin, RetryMixin
 
 logger = logging.getLogger(__name__)
 
@@ -453,81 +453,28 @@ class HetznerProvider(BaseProvider, HttpClientMixin, RetryMixin):
             )
             raise HetznerAPIError(f"Unexpected error: {str(e)}") from e
 
-    async def _power_action(
-        self,
-        server_id: str,
-        action_path: str,
-        *,
-        verb: str,
-        gerund: str,
-        done: str,
-    ) -> bool:
-        """Perform a power operation on a server (poweron/poweroff/reboot/shutdown).
-
-        Shared implementation for start/stop/reboot/shutdown_server — they differ
-        only in the endpoint and the log text.
-
-        Args:
-            server_id: Server ID
-            action_path: Action endpoint suffix (poweron/poweroff/reboot/shutdown)
-            verb: Verb used in error logs (start/stop/reboot/shutdown)
-            gerund: Gerund used in in-progress and unexpected-error logs (starting/...)
-            done: Past participle used in the success log (started/stopped/...)
-
-        Returns:
-            True if the operation succeeded, False on error
-        """
-        logger.info(f"{gerund.capitalize()} Hetzner server {server_id}...")
-
-        try:
-
-            async def make_request() -> dict[str, Any]:
-                """Perform a single POST request for the power action and return the parsed JSON."""
-                url = f"{self.base_url}/servers/{server_id}/actions/{action_path}"
-                return await self._post_json(url)
-
-            # Critical operation - 5 attempts instead of 3
-            await self._retry_with_backoff(make_request, config=RetryConfig(max_retries=5))
-
-            logger.info(f"Hetzner server {server_id} {done}")
-            return True
-
-        except (HetznerConflictError, HetznerLockedError):
-            # State conflict or the server is locked - this is normal
-            logger.warning(f"Cannot {verb} server {server_id}: conflict or locked")
-            return False
-        except (HetznerAuthenticationError, HetznerPermissionError, HetznerAPIError) as e:
-            logger.error(f"Failed to {verb} Hetzner server {server_id}: {e}")
-            return False
-        except Exception as e:
-            logger.error(
-                f"Unexpected error {gerund} Hetzner server {server_id}: {e}",
-                exc_info=True,
-            )
-            return False
-
     async def start_server(self, server_id: str) -> bool:
         """Start a stopped server (POST /servers/{id}/actions/poweron)."""
-        return await self._power_action(
-            server_id, "poweron", verb="start", gerund="starting", done="started"
+        return await self._post_power_action(
+            f"{self.base_url}/servers/{server_id}/actions/poweron", expect_action=True
         )
 
     async def stop_server(self, server_id: str) -> bool:
         """Hard power off a server (POST /servers/{id}/actions/poweroff)."""
-        return await self._power_action(
-            server_id, "poweroff", verb="stop", gerund="stopping", done="stopped"
+        return await self._post_power_action(
+            f"{self.base_url}/servers/{server_id}/actions/poweroff", expect_action=True
         )
 
     async def reboot_server(self, server_id: str) -> bool:
         """Reboot a server via ACPI (POST /servers/{id}/actions/reboot)."""
-        return await self._power_action(
-            server_id, "reboot", verb="reboot", gerund="rebooting", done="rebooted"
+        return await self._post_power_action(
+            f"{self.base_url}/servers/{server_id}/actions/reboot", expect_action=True
         )
 
     async def shutdown_server(self, server_id: str) -> bool:
         """Gracefully shut down a server via ACPI (POST /servers/{id}/actions/shutdown)."""
-        return await self._power_action(
-            server_id, "shutdown", verb="shutdown", gerund="shutting down", done="shutdown"
+        return await self._post_power_action(
+            f"{self.base_url}/servers/{server_id}/actions/shutdown", expect_action=True
         )
 
     async def get_balance(self) -> None:

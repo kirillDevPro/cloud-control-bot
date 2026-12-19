@@ -680,6 +680,9 @@ async def servers_sync_task(
 
                 added_servers = sync_result["added_servers"]
                 removed_servers = sync_result["removed_servers"]
+                # Invalidate every button action before yielding to any notification.
+                for server in removed_servers:
+                    clear_operation_cooldown(server.composite_key)
                 ip_changed_servers = sync_result.get("ip_changed_servers", [])
 
                 # Log information about servers whose removal was skipped
@@ -773,7 +776,6 @@ async def servers_sync_task(
 
                     # Drop the removed server's per-server notification state (anti-leak).
                     forget_server(composite_key)
-                    clear_operation_cooldown(composite_key)
                     # Drop the removed server's in-memory service-check alert/schedule
                     # state. Deliberately NOT deleting its persisted check config: a
                     # provider returning an erroneous empty list must not vaporize a

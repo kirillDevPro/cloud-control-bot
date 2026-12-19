@@ -19,7 +19,7 @@ from ..models import ProviderType, Server, ServerStatus
 from ..storage.balance import PrepaidBalanceRecord
 from ._inventory import InventoryPages
 from .base import BaseProvider
-from .mixins import HttpClientMixin, RetryConfig, RetryMixin
+from .mixins import HttpClientMixin, RetryMixin
 
 logger = logging.getLogger(__name__)
 
@@ -371,59 +371,6 @@ class VultrProvider(BaseProvider, HttpClientMixin, RetryMixin):
             logger.error(f"Unexpected error fetching server {server_id}: {e}", exc_info=True)
             raise
 
-    async def _power_action(
-        self,
-        server_id: str,
-        action_path: str,
-        *,
-        noun: str,
-        gen: str,
-        done: str,
-    ) -> bool:
-        """Perform a power operation on an instance (start/halt/reboot).
-
-        Shared implementation for start/stop/reboot_server — they differ only
-        by endpoint and the word forms used in the log messages.
-
-        Args:
-            server_id: Server ID
-            action_path: Endpoint suffix (start/halt/reboot)
-            noun: Action noun for the in-progress log (Starting/...)
-            gen: Action noun for error logs (starting/...)
-            done: Past participle for the success log (started/stopped/...)
-
-        Returns:
-            bool: True if the operation succeeded, False otherwise
-        """
-        logger.info(f"{noun} server {server_id}...")
-
-        try:
-
-            async def make_request() -> httpx.Response:
-                """POST the power action endpoint.
-
-                Returns:
-                    httpx.Response: Response after raise_for_status() succeeds.
-                """
-                url = f"{self.base_url}/instances/{server_id}/{action_path}"
-                return await self._post_without_json(url)
-
-            # Critical operation - 5 retries
-            await self._retry_with_backoff(make_request, config=RetryConfig(max_retries=5))
-
-            logger.info(f"Server {server_id} {done}")
-            return True
-
-        except (VultrAuthenticationError, VultrPermissionError) as e:
-            logger.error(f"Critical error {gen} server {server_id}: {e}", exc_info=True)
-            return False
-        except VultrNotFoundError:
-            logger.error(f"Server {server_id} not found for {gen}")
-            return False
-        except Exception as e:
-            logger.error(f"Error {gen} server {server_id}: {e}", exc_info=True)
-            return False
-
     async def start_server(self, server_id: str) -> bool:
         """Start a stopped server.
 
@@ -433,8 +380,8 @@ class VultrProvider(BaseProvider, HttpClientMixin, RetryMixin):
         Returns:
             bool: True if the operation succeeded, False otherwise.
         """
-        return await self._power_action(
-            server_id, "start", noun="Starting", gen="starting", done="started"
+        return await self._post_power_action(
+            f"{self.base_url}/instances/{server_id}/start", expect_action=False
         )
 
     async def stop_server(self, server_id: str) -> bool:
@@ -446,8 +393,8 @@ class VultrProvider(BaseProvider, HttpClientMixin, RetryMixin):
         Returns:
             bool: True if the operation succeeded, False otherwise.
         """
-        return await self._power_action(
-            server_id, "halt", noun="Stopping", gen="stopping", done="stopped"
+        return await self._post_power_action(
+            f"{self.base_url}/instances/{server_id}/halt", expect_action=False
         )
 
     async def shutdown_server(self, server_id: str) -> bool:
@@ -464,8 +411,8 @@ class VultrProvider(BaseProvider, HttpClientMixin, RetryMixin):
         Returns:
             bool: True if the operation succeeded, False otherwise.
         """
-        return await self._power_action(
-            server_id, "reboot", noun="Rebooting", gen="rebooting", done="rebooted"
+        return await self._post_power_action(
+            f"{self.base_url}/instances/{server_id}/reboot", expect_action=False
         )
 
     async def get_balance(self) -> PrepaidBalanceRecord | None:

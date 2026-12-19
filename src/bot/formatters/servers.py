@@ -205,14 +205,12 @@ def format_confirmation_message(action: str, server: Server) -> str:
     )
 
 
-# Operation -> catalog keys for the result wording. The "done" word is a past
-# participle used in the success body; the "err" word names the operation in the
-# error title. Code-coupled action keys ("start"/"stop"/...) are NOT translated.
-_ACTION_DONE_KEYS: dict[str, str] = {
-    "start": "action.start.done",
-    "stop": "action.stop.done",
-    "reboot": "action.reboot.done",
-    "shutdown": "action.shutdown.done",
+# The provider acknowledges a request before the server reaches the requested state.
+_ACTION_REQUEST_KEYS: dict[str, str] = {
+    "start": "action.start.request",
+    "stop": "action.stop.request",
+    "reboot": "action.reboot.request",
+    "shutdown": "action.shutdown.request",
 }
 _ACTION_ERR_KEYS: dict[str, str] = {
     "start": "action.start.err",
@@ -223,30 +221,31 @@ _ACTION_ERR_KEYS: dict[str, str] = {
 
 
 def format_operation_result(
-    action: str, server_name: str, success: bool, error: str | None = None
+    action: str, server_name: str, success: bool | None, error: str | None = None
 ) -> str:
     """
-    Format the result of a completed operation.
+    Format the acknowledgement of a power command.
 
     Args:
         action: Operation type ("start", "stop", "reboot", "shutdown").
         server_name: Server name.
-        success: Whether the operation succeeded.
+        success: Whether the request was accepted, or None if unconfirmed.
         error: Error text (if any).
 
     Returns:
         Formatted result text in the active language.
     """
-    done_word = _(_ACTION_DONE_KEYS.get(action, "action.generic.done"))
-    err_word = _(_ACTION_ERR_KEYS.get(action, "action.generic.err"))
-
+    if success is None:
+        return blocks(esc(server_name), _("srv.op_unconfirmed"))
     if success:
+        request = _(_ACTION_REQUEST_KEYS.get(action, "action.generic.request"))
         return blocks(
             _("srv.op_success_title"),
-            _("srv.op_success_body", name=esc(server_name), action=done_word),
+            _("srv.op_success_body", name=esc(server_name), action=request),
             _("srv.op_success_hint"),
         )
 
+    err_word = _(_ACTION_ERR_KEYS.get(action, "action.generic.err"))
     sections: list[str] = [
         _("srv.op_error_title", action=err_word),
         _("srv.op_error_body", name=esc(server_name)),
