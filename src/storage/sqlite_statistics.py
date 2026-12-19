@@ -1134,12 +1134,22 @@ class SqliteStatisticsRepository:
             for key in present_keys
             if (parts := self._split_composite_key(key)) is not None
         }
-        cutoff_ts = int(datetime.now().timestamp()) - self._deleted_grace_seconds
+        now = int(datetime.now().timestamp())
+        cutoff_ts = now - self._deleted_grace_seconds
         try:
             with self._locked_connection() as conn:
                 rows = conn.execute(
-                    "SELECT server_id, provider_alias FROM deleted_servers WHERE deleted_at < ?",
-                    (cutoff_ts,),
+                    """
+                    SELECT d.server_id, d.provider_alias,
+                           EXISTS (SELECT 1 FROM hourly_stats p
+                                   WHERE p.server_id=d.server_id AND p.provider_type=d.provider_alias
+                                     AND p.updated_at >= ?)
+                        OR EXISTS (SELECT 1 FROM check_hourly_stats c
+                                   WHERE c.server_id=d.server_id AND c.provider_alias=d.provider_alias
+                                     AND c.updated_at >= ?) AS recent_activity
+                    FROM deleted_servers d WHERE d.deleted_at < ?
+                    """,
+                    (cutoff_ts, cutoff_ts, cutoff_ts),
                 ).fetchall()
 
                 purged = 0
@@ -1151,11 +1161,19 @@ class SqliteStatisticsRepository:
                             f"tombstoned; keeping its history and clearing the tombstone"
                         )
                         continue
+                    # A rollback followed by a restart can leave an old tombstone
+                    # for a server monitored again during the grace period.
+                    if row["recent_activity"] and self._deleted_grace_seconds:
+                        conn.execute(
+                            "UPDATE deleted_servers SET deleted_at=? "
+                            "WHERE server_id=? AND provider_alias=?",
+                            (now, server_id, provider_alias),
+                        )
+                        continue
                     self._delete_server_rows(conn, provider_alias, server_id)
                     purged += 1
 
-                # One statement clears every tombstone handled above (purged or spared):
-                # nothing can insert a row meanwhile, the write lock is held throughout.
+                # Renewed markers are outside the cutoff and survive this delete.
                 conn.execute("DELETE FROM deleted_servers WHERE deleted_at < ?", (cutoff_ts,))
 
                 # Advance the gate only after a successful purge so a failure retries.
