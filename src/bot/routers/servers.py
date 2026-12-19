@@ -28,6 +28,7 @@ from ..utils import (
     show_screen,
 )
 from ..utils.server_lookup import resolve_server
+from ..utils.server_state import apply_server_status
 from ...storage.service_checks_store import get_checks
 from ..formatters import (
     format_provider_selection,
@@ -521,7 +522,7 @@ async def callback_server_control(
     power_status = await _fetch_power_status(provider_manager, server)
 
     # Get the current state from shared_state (use the server's composite_key)
-    state = shared_state.get(server.composite_key, {})
+    state = apply_server_status(server, shared_state)
 
     # Get 24-hour statistics and the last 5 ping results
     stats_24h = stats_repo.get_recent_statistics(server.id, server.effective_alias, hours=24)
@@ -547,6 +548,7 @@ async def callback_server_start(
     callback: CallbackQuery,
     servers_repo: ServersRepository,
     provider_manager: ProviderManager,
+    shared_state: DictProxy,
 ) -> None:
     """Start a server without an additional confirmation step.
 
@@ -556,6 +558,7 @@ async def callback_server_start(
     Args:
         callback: Callback query carrying an encoded server composite key.
         servers_repo: Server repository.
+        shared_state: Live status for the server name.
         provider_manager: Cloud provider manager.
 
     Returns:
@@ -564,6 +567,7 @@ async def callback_server_start(
     server = await resolve_server(callback, servers_repo, "server_start_")
     if not server:
         return
+    apply_server_status(server, shared_state)
 
     provider = await _acquire_cooldown_and_provider(
         callback, server, provider_manager
@@ -579,13 +583,14 @@ async def callback_server_start(
 @servers_router.callback_query(F.data.startswith("server_stop_"))
 @handle_telegram_errors
 async def callback_server_stop_request(
-    callback: CallbackQuery, servers_repo: ServersRepository
+    callback: CallbackQuery, servers_repo: ServersRepository, shared_state: DictProxy
 ) -> None:
     """Show the stop confirmation screen for a server.
 
     Args:
         callback: Callback query carrying an encoded server composite key.
         servers_repo: Server repository.
+        shared_state: Live status for the server name.
 
     Returns:
         None.
@@ -593,6 +598,7 @@ async def callback_server_stop_request(
     server = await resolve_server(callback, servers_repo, "server_stop_")
     if not server:
         return
+    apply_server_status(server, shared_state)
 
     text = format_confirmation_message("stop", server)
     await safe_edit_message(callback, text, get_confirmation_keyboard("stop", server.composite_key))
@@ -603,13 +609,14 @@ async def callback_server_stop_request(
 @servers_router.callback_query(F.data.startswith("server_reboot_"))
 @handle_telegram_errors
 async def callback_server_reboot_request(
-    callback: CallbackQuery, servers_repo: ServersRepository
+    callback: CallbackQuery, servers_repo: ServersRepository, shared_state: DictProxy
 ) -> None:
     """Show the reboot confirmation screen for a server.
 
     Args:
         callback: Callback query carrying an encoded server composite key.
         servers_repo: Server repository.
+        shared_state: Live status for the server name.
 
     Returns:
         None.
@@ -617,6 +624,7 @@ async def callback_server_reboot_request(
     server = await resolve_server(callback, servers_repo, "server_reboot_")
     if not server:
         return
+    apply_server_status(server, shared_state)
 
     text = format_confirmation_message("reboot", server)
     await safe_edit_message(
@@ -629,13 +637,14 @@ async def callback_server_reboot_request(
 @servers_router.callback_query(F.data.startswith("server_shutdown_"))
 @handle_telegram_errors
 async def callback_server_shutdown_request(
-    callback: CallbackQuery, servers_repo: ServersRepository
+    callback: CallbackQuery, servers_repo: ServersRepository, shared_state: DictProxy
 ) -> None:
     """Show the graceful-shutdown confirmation screen for a server.
 
     Args:
         callback: Callback query carrying an encoded server composite key.
         servers_repo: Server repository.
+        shared_state: Live status for the server name.
 
     Returns:
         None.
@@ -643,6 +652,7 @@ async def callback_server_shutdown_request(
     server = await resolve_server(callback, servers_repo, "server_shutdown_")
     if not server:
         return
+    apply_server_status(server, shared_state)
 
     text = format_confirmation_message("shutdown", server)
     await safe_edit_message(
@@ -658,12 +668,14 @@ async def callback_server_confirm(
     callback: CallbackQuery,
     servers_repo: ServersRepository,
     provider_manager: ProviderManager,
+    shared_state: DictProxy,
 ) -> None:
     """Confirm and execute a stop, reboot, or graceful-shutdown operation.
 
     Args:
         callback: Callback query carrying the operation and server key.
         servers_repo: Server repository.
+        shared_state: Live status for the server name.
         provider_manager: Cloud provider manager.
 
     Returns:
@@ -678,6 +690,7 @@ async def callback_server_confirm(
     server = await resolve_server(callback, servers_repo, prefix)
     if not server:
         return
+    apply_server_status(server, shared_state)
 
     provider = await _acquire_cooldown_and_provider(
         callback, server, provider_manager
@@ -776,7 +789,7 @@ async def callback_server_refresh(
     power_status = await _fetch_power_status(provider_manager, server)
 
     # Get the current state from shared_state (use the server's composite_key)
-    state = shared_state.get(server.composite_key, {})
+    state = apply_server_status(server, shared_state)
 
     # Get 24-hour statistics and the last 5 ping results
     stats_24h = stats_repo.get_recent_statistics(server.id, server.effective_alias, hours=24)

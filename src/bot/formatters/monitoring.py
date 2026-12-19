@@ -3,7 +3,6 @@
 import logging
 from datetime import datetime, timezone
 from typing import Any
-from multiprocessing.managers import DictProxy
 
 from ...models import Server, PingStatistics, PingResult
 from ...storage import SqliteStatisticsRepository
@@ -26,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 def format_monitoring_dashboard(
     servers: list[Server],
-    shared_state: DictProxy,
+    shared_state: dict[str, dict],
     stats_repo: SqliteStatisticsRepository,
     balance_repo: BalanceRepository | None = None,
     provider_manager: ProviderManager | None = None,
@@ -176,7 +175,7 @@ def format_monitoring_dashboard(
     return blocks(*sections)
 
 
-def format_servers_list(servers: list[Server], shared_state: DictProxy, page: int = 0) -> str:
+def format_servers_list(servers: list[Server], shared_state: dict[str, dict], page: int = 0) -> str:
     """
     Format the server list for display.
 

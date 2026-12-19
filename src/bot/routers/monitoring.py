@@ -23,6 +23,7 @@ from ..utils import (
     show_screen,
 )
 from ..utils.server_lookup import resolve_server
+from ..utils.server_state import apply_server_status
 from ..formatters import (
     format_monitoring_dashboard,
     format_servers_list,
@@ -68,11 +69,11 @@ async def cmd_monitoring(
     servers = servers_repo.get_all()
 
     # Refresh server status from shared_state
-    apply_shared_status(servers, shared_state)
+    snapshot = apply_shared_status(servers, shared_state)
 
     # Format the dashboard
     text = format_monitoring_dashboard(
-        servers, shared_state, stats_repo, balance_repo, provider_manager
+        servers, snapshot, stats_repo, balance_repo, provider_manager
     )
 
     # Send as the single live section screen (deletes this chat's previous one).
@@ -111,10 +112,10 @@ async def callback_monitor_page(
     servers = servers_repo.get_all()
 
     # Refresh server status
-    apply_shared_status(servers, shared_state)
+    snapshot = apply_shared_status(servers, shared_state)
 
     # Format the message
-    text = format_servers_list(servers, shared_state, page=page)
+    text = format_servers_list(servers, snapshot, page=page)
 
     # Safely update the message
     await safe_edit_message(callback, text, get_monitoring_keyboard(servers, page=page))
@@ -147,10 +148,10 @@ async def callback_monitor_refresh(
     servers = servers_repo.get_all()
 
     # Refresh server status
-    apply_shared_status(servers, shared_state)
+    snapshot = apply_shared_status(servers, shared_state)
 
     # Format the message
-    text = format_servers_list(servers, shared_state, page=page)
+    text = format_servers_list(servers, snapshot, page=page)
 
     # Safely update the message
     await safe_edit_message(callback, text, get_monitoring_keyboard(servers, page=page))
@@ -182,7 +183,7 @@ async def callback_monitor_details(
         return
 
     # Get the current state (keyed by the server's composite_key)
-    state = shared_state.get(server.composite_key, {})
+    state = apply_server_status(server, shared_state)
 
     # Get statistics for the last 24 hours
     stats_24h = stats_repo.get_recent_statistics(server.id, server.effective_alias, hours=24)
@@ -205,6 +206,7 @@ async def callback_monitor_stats(
     callback: CallbackQuery,
     servers_repo: ServersRepository,
     stats_repo: SqliteStatisticsRepository,
+    shared_state: DictProxy,
 ) -> None:
     """Show full statistics for a single server in the current screen.
 
@@ -212,6 +214,7 @@ async def callback_monitor_stats(
         callback: Callback query carrying an encoded server composite key.
         servers_repo: Server repository.
         stats_repo: Statistics repository.
+        shared_state: Live worker status for the server heading.
 
     Returns:
         None.
@@ -220,6 +223,7 @@ async def callback_monitor_stats(
     if not server:
         return
 
+    apply_server_status(server, shared_state)
     # Get statistics for different time windows
     stats_1h = stats_repo.get_recent_statistics(server.id, server.effective_alias, hours=1)
     stats_24h = stats_repo.get_recent_statistics(server.id, server.effective_alias, hours=24)
@@ -253,10 +257,10 @@ async def callback_monitor_back(
     servers = servers_repo.get_all()
 
     # Refresh server status
-    apply_shared_status(servers, shared_state)
+    snapshot = apply_shared_status(servers, shared_state)
 
     # Format the message
-    text = format_servers_list(servers, shared_state, page=0)
+    text = format_servers_list(servers, snapshot, page=0)
 
     # Safely update the message
     await safe_edit_message(callback, text, get_monitoring_keyboard(servers, page=0))

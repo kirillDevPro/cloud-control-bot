@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from multiprocessing.managers import DictProxy
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
@@ -17,6 +18,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from ...background_tasks.service_checks import mark_check_dirty
+from ...models import Server
 from ...models.service_check import CheckDefinition, CheckType
 from ...providers.manager import ProviderManager
 from ...storage import ServersRepository, SqliteStatisticsRepository
@@ -37,6 +39,7 @@ from ..keyboards import (
 from ..utils import decode_callback_data, handle_telegram_errors, safe_edit_message, show_screen
 from ..utils.rich import blocks
 from ..utils.server_lookup import resolve_server
+from ..utils.server_state import apply_server_status
 from .servers import _fetch_power_status, _server_supports_graceful
 
 logger = logging.getLogger(__name__)
@@ -118,22 +121,11 @@ def _parse_bounded_int(raw: str, low: int, high: int) -> int | None:
 
 
 async def _show_checks_list(
-    callback: CallbackQuery, servers_repo: ServersRepository, server_key: str
+    callback: CallbackQuery, server: Server, shared_state: DictProxy
 ) -> None:
-    """Render the checks-list screen for a server (edits the current message in place).
-
-    Args:
-        callback: The callback whose message is edited.
-        servers_repo: Server repository.
-        server_key: The server's composite key.
-
-    Returns:
-        None.
-    """
-    server = servers_repo.get_by_composite_key(server_key)
-    if not server:
-        await callback.answer(_("common.server_not_found"))
-        return
+    """Render the check list using the live status of the resolved server."""
+    apply_server_status(server, shared_state)
+    server_key = server.composite_key
     checks = get_checks(server_key)
     await safe_edit_message(
         callback, format_checks_list(server, checks), get_checks_list_keyboard(server_key, checks)
@@ -143,7 +135,7 @@ async def _show_checks_list(
 @checks_router.callback_query(F.data.startswith("chk_list_"))
 @handle_telegram_errors
 async def callback_checks_list(
-    callback: CallbackQuery, servers_repo: ServersRepository, state: FSMContext
+    callback: CallbackQuery, servers_repo: ServersRepository, state: FSMContext, shared_state: DictProxy
 ) -> None:
     """Open a server's service-check list.
 
@@ -155,6 +147,7 @@ async def callback_checks_list(
         callback: Callback query carrying the encoded server key.
         servers_repo: Server repository.
         state: FSM context (cleared here in case a wizard was mid-flight).
+        shared_state: Live status for the server heading.
 
     Returns:
         None.
@@ -163,7 +156,7 @@ async def callback_checks_list(
     server = await resolve_server(callback, servers_repo, "chk_list_")
     if not server:
         return
-    await _show_checks_list(callback, servers_repo, server.composite_key)
+    await _show_checks_list(callback, server, shared_state)
     await callback.answer()
 
 
@@ -425,6 +418,7 @@ async def callback_check_delete_confirmed(
     callback: CallbackQuery,
     servers_repo: ServersRepository,
     stats_repo: SqliteStatisticsRepository,
+    shared_state: DictProxy,
 ) -> None:
     """Delete a check (config + stored state) and return to the list.
 
@@ -432,6 +426,7 @@ async def callback_check_delete_confirmed(
         callback: Callback query carrying the encoded server_key|check_id.
         servers_repo: Server repository.
         stats_repo: Statistics repository (to drop the check's stored state).
+        shared_state: Live status for the server heading.
 
     Returns:
         None.
@@ -448,7 +443,10 @@ async def callback_check_delete_confirmed(
         # restart with its history already erased. The task's in-memory alert and schedule
         # state self-heals next cycle (it prunes keys not in the live config).
         await _delete_check_state(stats_repo, server.id, server.effective_alias, check_id)
-    await _show_checks_list(callback, servers_repo, server_key)
+    if not server:
+        await callback.answer(_("common.server_not_found"))
+        return
+    await _show_checks_list(callback, server, shared_state)
     await callback.answer(_("checks.deleted") if persisted else _("checks.not_saved"))
 
 
