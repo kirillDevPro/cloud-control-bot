@@ -653,7 +653,7 @@ class PingManager:
         - A forced restart of monitoring is required
 
         Args:
-            server_id: Server ID (composite key in the format "provider:server_id").
+            server_id: Server composite key, including an unambiguous legacy key.
             reason: Reason for the restart (for logging).
 
         Raises:
@@ -661,14 +661,8 @@ class PingManager:
         """
         logger.info(f"Restarting worker for {server_id}, reason: {reason}")
         try:
-            # Stop the current worker
-            if server_id in self.workers:
-                self.stop_worker(server_id)
-                logger.debug(f"Stopped old worker for {server_id}")
-            else:
-                logger.warning(f"No running worker found for {server_id}")
-
-            # Start a new worker with the current data
+            # stop_worker resolves legacy keys and tolerates a missing worker.
+            self.stop_worker(server_id)
             self.start_worker(server_id)
             logger.info(f"Successfully restarted worker for {server_id}")
         except Exception as e:
@@ -707,7 +701,7 @@ class PingManager:
         Return information about a worker.
 
         Args:
-            server_id: Server ID.
+            server_id: Canonical composite key.
 
         Returns:
             WorkerInfo, or None if the worker is not found.
@@ -723,7 +717,7 @@ class PingManager:
         liveness matters.
 
         Args:
-            server_id: Server ID or composite key.
+            server_id: Canonical composite key.
 
         Returns:
             True if a worker is registered, False otherwise.
