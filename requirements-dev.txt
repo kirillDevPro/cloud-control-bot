@@ -4,4 +4,4 @@
 # Tool configuration lives in pyproject.toml.
 
 ruff==0.17.8
-mypy==2.4.1
+mypy==2.5.0
